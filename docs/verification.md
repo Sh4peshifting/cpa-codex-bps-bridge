@@ -2,11 +2,13 @@
 
 | 目标 | 当前覆盖 |
 | --- | --- |
-| Linux amd64 | 官方 CPA v8.1.14 动态库加载、热配置、停用，原生 Responses 流经本地模拟 Codex 上游。已检查 Linux 安装包使用的 GLIBC 符号版本。 |
-| Linux arm64、macOS amd64/arm64、Windows amd64/arm64 | 需要对应平台上的原生构建、加载和生命周期测试。当前发布矩阵只有 Linux amd64。 |
+| Linux amd64/arm64 | 官方 CPA v8.1.14 动态库加载、热配置、停用，原生 Responses 流经本地模拟 Codex 上游。Linux 安装包的 GLIBC 符号版本不高于 2.17，amd64 另在 GLIBC 2.17 容器内通过真实加载。 |
+| Windows amd64/arm64 | GitHub 原生 runner 上通过构建、官方商店 SDK 的模拟安装与升级及官方 CPA v8.1.14 加载、热生效和停用。 |
+| macOS amd64 | 动态库和包已构建。官方 CPA v8.1.14 加载时 Go 运行时在插件回调中触发 `fatal error: unknown caller pc`。不进入发布矩阵。 |
+| macOS arm64 | 尚无已完成的原生加载结果。不进入发布矩阵。 |
 | 管理面板 v1.29.5 | Chromium 验证真实面板插件菜单、自动和手动登录、密钥错误与退出、桌面和移动端尺寸、明暗主题、分页与搜索，并通过原生配置弹窗验证分页设置热生效。 |
 | Cloudflare Access | 浏览器测试模拟 HTML 登录页、HttpOnly 会话 Cookie 和跨源 302。真实 Access 部署尚未验证。 |
-| CPA 早期及未来版本、no-plugin 构建 | 除 v8.1.14 外未声明兼容。注册检查原生 C ABI 1 和管理 schema 6 及以上，no-plugin 构建不能加载。 |
+| CPA 早期及未来版本、no-plugin 构建 | 除 v8.1.14 外未声明兼容。注册检查原生 C ABI 1 和管理 schema 6 及以上。已用官方 v8.1.14 Linux amd64 no-plugin 二进制确认 `X-CPA-SUPPORT-PLUGIN: 0` 和插件路由不可用。 |
 
 Responses 的协议转换和功能矩阵仍受宿主执行入口及 BPS 授权阻塞。当前测试只验证原生 HTTP Responses SSE 不受诊断插件影响。BPS 流式和非流式、WebSocket、工具、结构化输出、图片、跨轮次引用以及用量均未验证。
 
@@ -46,5 +48,8 @@ Release 流水线校验上传草稿中的资产与本地验证结果完全相同
 | 打包和流水线 | `c21cee0` | actionlint，manylinux2014 本地构建，官方商店 SDK 验证 ZIP、校验和、模拟安装与升级。真实 v8.1.14 加载升级后的库。 |
 
 本地验证包 `cpa-codex-bps-bridge_0.0.1_linux_amd64.zip` 的 SHA-256 为
-`67707395cf530b27d901c24f89d790a7dffb55c2ce1c1c44b61a410d3cf53388`。
+`d2ad434d5a2720bf1365fff28e45d341be535b5232bfb230e24d4d452e8f6278`。
 它是模拟发布验证产物。公开发布流程需要最终 tag 和 GitHub 上的发布权限。
+
+Windows 校验以及 Linux 两种架构的结果见 [GitHub Actions 平台验证](https://github.com/bul1horn/cpa-codex-bps-bridge/actions/runs/47190083286)。
+macOS amd64 加载失败明细见 [GitHub Actions job](https://github.com/bul1horn/cpa-codex-bps-bridge/actions/runs/47189795941/job/144551798868)。

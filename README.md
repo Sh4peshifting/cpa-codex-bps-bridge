@@ -6,7 +6,7 @@
 
 ## 使用
 
-- 已在带原生插件支持的 CLIProxyAPI **v8.1.14 Linux amd64**、管理面板 **v1.29.5** 上验证。Linux 发布构建使用 manylinux2014 工具链，并检查 GLIBC 版本要求不高于 2.17。
+- 已在带原生插件支持的 CLIProxyAPI **v8.1.14** 上验证 **Linux 和 Windows 的 amd64、arm64**，浏览器测试使用管理面板 **v1.29.5**。Linux 发布构建使用 manylinux2014 工具链，并检查 GLIBC 版本要求不高于 2.17。
 - 需要本地安装时，从源码构建库，放到 CPA 配置的插件目录，并将 [配置示例](config.example.yaml) 合并到现有 YAML。打开管理面板，在侧边栏选择 **CPA Codex BPS Bridge**。
 - 如果当前同源 CPA 面板启用了「记住密码」，插件会验证面板保存的登录信息。否则在插件页输入当前 CPA 管理密钥。密钥验证、Access 登录和 Codex 账号状态是不同的状态。
 - 在原生插件配置弹窗中可设置 `page-size`。默认 20，范围 1 至 100，下一次列表请求生效。宿主的 `plugins.enabled` 和 `plugins.configs.cpa-codex-bps-bridge.enabled` 控制动态库加载。

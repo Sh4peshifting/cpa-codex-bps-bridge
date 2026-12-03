@@ -19,16 +19,12 @@ jobs:
         include:
           - {system: linux, arch: amd64, runner: ubuntu-24.04, browser: true}
           - {system: linux, arch: arm64, runner: ubuntu-24.04-arm, browser: false}
-          - {system: darwin, arch: amd64, runner: macos-15-intel, browser: false}
-          - {system: darwin, arch: arm64, runner: macos-15, browser: false}
           - {system: windows, arch: amd64, runner: windows-latest, browser: false}
           - {system: windows, arch: arm64, runner: windows-11-arm, browser: false}
     defaults:
       run:
         shell: bash
     timeout-minutes: 30
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -36,6 +32,7 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: go.mod
+          architecture: ${{ matrix.arch == 'amd64' && 'x64' || 'arm64' }}
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
@@ -58,7 +55,13 @@ jobs:
       - name: Prepare checksum-verified native tools
         env:
           BROWSER: ${{ matrix.browser }}
+          PLATFORM: ${{ matrix.system }}/${{ matrix.arch }}
         run: |
+          actual="$(go env GOHOSTOS)/$(go env GOHOSTARCH)"
+          if [[ $actual != "$PLATFORM" ]]; then
+            printf 'Expected Go host %s, found %s\n' "$PLATFORM" "$actual" >&2
+            exit 1
+          fi
           panel=()
           if [[ $BROWSER == true ]]; then panel+=(--panel); fi
           python scripts/fetch_test_dependencies.py "$RUNNER_TEMP/cpa" --compiler "${panel[@]}"
@@ -87,12 +90,12 @@ jobs:
           panel=()
           if [[ -n ${CPA_TEST_PANEL:-} ]]; then panel=(--panel "$CPA_TEST_PANEL"); fi
           python scripts/test_platform.py --dir dist --version "$VERSION" --cpa "$CPA_TEST_BINARY" "${panel[@]}"
-      - name: Save verified ZIP and checksum
-        if: github.ref_type == 'tag' && matrix.browser
+      - name: Save verified ZIP
+        if: github.ref_type == 'tag'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: verified-release
-          path: dist/release/
+          name: verified-release-${{ matrix.system }}-${{ matrix.arch }}
+          path: dist/release/*.zip
           if-no-files-found: error
 
   publish:
@@ -111,21 +114,23 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          name: verified-release
+          pattern: verified-release-*
+          merge-multiple: true
           path: dist/release
       - name: Verify, stage and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          [[ $GITHUB_REF_NAME == "v$VERSION" ]]
-          python3 scripts/package.py verify --dir dist/release --version "$VERSION" --platform linux/amd64
+          version=${GITHUB_REF_NAME#v}
+          platforms=(--platform linux/amd64 --platform linux/arm64 --platform windows/amd64 --platform windows/arm64)
+          python3 scripts/package.py checksums --dir dist/release --version "$version" "${platforms[@]}"
+          python3 scripts/package.py verify --dir dist/release --version "$version" "${platforms[@]}"
           gh release create "$GITHUB_REF_NAME" dist/release/* --verify-tag --draft \
             --title "$GITHUB_REF_NAME" --notes-file docs/release-notes.md
           verification=$(mktemp -d)
           gh release download "$GITHUB_REF_NAME" --dir "$verification" --pattern '*.zip' --pattern 'checksums.txt'
-          python3 scripts/package.py verify --dir "$verification" --version "$VERSION" --platform linux/amd64
+          python3 scripts/package.py verify --dir "$verification" --version "$version" "${platforms[@]}"
           cmp dist/release/checksums.txt "$verification/checksums.txt"
           gh release edit "$GITHUB_REF_NAME" --draft=false
