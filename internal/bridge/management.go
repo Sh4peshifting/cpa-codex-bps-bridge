@@ -39,6 +39,9 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 	if req.Method != http.MethodGet {
 		return managementError(http.StatusMethodNotAllowed, "method_not_allowed")
 	}
+	if asset, ok := strings.CutPrefix(req.Path, resource+"/"); ok {
+		return serveResource(asset)
+	}
 	switch req.Path {
 	case management + "/status":
 		return managementJSON(http.StatusOK, map[string]any{

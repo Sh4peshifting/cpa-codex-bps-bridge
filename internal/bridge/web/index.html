@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>CPA Codex BPS Bridge</title>
+  <link rel="stylesheet" href="./app.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>CPA Codex BPS Bridge</h1>
+    <p class="notice">当前宿主接口不支持在选中 Codex 账号后切换至 BPS。此版本提供认证文件诊断。</p>
+    <p id="message" role="status" aria-live="polite">正在检查 CPA 管理登录状态…</p>
+    <button id="restore-access" class="primary" type="button" hidden>重新登录 Cloudflare Access</button>
+
+    <section id="login" class="card" aria-labelledby="login-title" hidden>
+      <h2 id="login-title">连接 CPA 管理接口</h2>
+      <form id="login-form" method="post" autocomplete="off">
+        <label for="key">管理密钥</label>
+        <p id="key-help" class="muted">使用当前 CPA 实例的管理密钥。</p>
+        <input id="key" type="password" autocomplete="off" aria-describedby="key-help" required>
+        <button class="primary" type="submit">验证并连接</button>
+      </form>
+    </section>
+
+    <section id="diagnostics" class="card" aria-labelledby="accounts-title" hidden>
+      <header class="section-header">
+        <h2 id="accounts-title">Codex 认证文件</h2>
+        <button id="refresh" type="button">刷新</button>
+      </header>
+      <form id="search-form" method="post" class="filters">
+        <div>
+          <label for="search">文件名</label>
+          <input id="search" type="search" maxlength="200" placeholder="搜索文件名">
+        </div>
+        <div>
+          <label for="filter">原生状态</label>
+          <select id="filter">
+            <option value="">全部</option>
+            <option value="active">可用</option>
+            <option value="disabled">已停用</option>
+            <option value="unavailable">不可用</option>
+            <option value="unknown">未知</option>
+          </select>
+        </div>
+        <button class="primary" type="submit">查询</button>
+      </form>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">文件名</th>
+            <th scope="col" class="status-column" title="状态来自 CPA 的原生 Codex 认证管理。">原生状态</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty" class="muted" hidden>没有符合条件的 Codex 认证文件。</p>
+      <nav class="pagination" aria-label="认证文件分页">
+        <span id="page-summary" aria-live="polite"></span>
+        <div>
+          <button id="prev" type="button" disabled>上一页</button>
+          <button id="next" type="button" disabled>下一页</button>
+        </div>
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

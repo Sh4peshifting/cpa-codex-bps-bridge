@@ -1,0 +1,13 @@
+{
+  "name": "cpa-codex-bps-bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "node --check internal/bridge/web/session.js && node --check internal/bridge/web/app.js && node --check tests/management.spec.js",
+    "test": "node --test tests/session.test.js",
+    "test:browser": "playwright test --config tests/playwright.config.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

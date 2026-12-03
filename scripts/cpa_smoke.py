@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Exercise the plugin in a real CPA process, with only synthetic local accounts."""
+
+import argparse
+import contextlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+PLUGIN = "cpa-codex-bps-bridge"
+MANAGEMENT = f"/v0/management/plugins/{PLUGIN}"
+RESOURCE = f"/v0/resource/plugins/{PLUGIN}/index.html"
+CPA_RELEASE = "8.1.14"
+
+
+def request(base, path, *, key=None, method="GET", body=None):
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    req = urllib.request.Request(base + path, headers=headers, method=method, data=data)
+    try:
+        response = urllib.request.urlopen(req, timeout=4)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        payload = response.read()
+        if response.headers.get_content_type() == "application/json":
+            payload = json.loads(payload)
+        return response.status, payload, response.headers
+
+
+def eventually(check):
+    cutoff = time.monotonic() + 25
+    while True:
+        try:
+            return check()
+        except (AssertionError, OSError, http.client.HTTPException):
+            if time.monotonic() >= cutoff:
+                raise
+            time.sleep(0.25)
+
+
+@contextlib.contextmanager
+def mock_codex():
+    upstream_key = secrets.token_urlsafe(24)
+    handled = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if (self.path != "/responses" or payload.get("model") != "gpt-5.2"
+                    or self.headers.get("Authorization") != f"Bearer {upstream_key}"):
+                self.send_error(400)
+                return
+            handled.append(payload["model"])
+            output = {"type": "message", "role": "assistant", "id": "msg_fixture",
+                      "status": "completed", "content": [{
+                          "type": "output_text", "text": "native-stream-fixture", "annotations": []
+                      }]}
+            response = {"id": "resp_fixture", "object": "response", "model": "gpt-5.2",
+                        "status": "completed", "output": [output],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+            events = [
+                {"type": "response.created", "response": {**response, "output": [], "status": "in_progress"}},
+                {"type": "response.output_text.delta", "item_id": "msg_fixture",
+                 "output_index": 0, "content_index": 0, "delta": "native-stream-fixture"},
+                {"type": "response.completed", "response": response},
+            ]
+            data = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", upstream_key, handled
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextlib.contextmanager
+def running_cpa(binary, plugins, panel=None):
+    with tempfile.TemporaryDirectory(prefix="cpa-bps-host-") as temp, mock_codex() as upstream:
+        upstream_url, upstream_key, handled = upstream
+        root = Path(temp)
+        auths = root / "auths"
+        auths.mkdir()
+        fixture = {"type": "codex", "email": "fixture@example.invalid", "expired": "2099-01-01T00:00:00Z"}
+        for name, disabled in (("active.json", False), ("disabled.json", True), ("second.json", False)):
+            (auths / name).write_text(json.dumps({**fixture, "disabled": disabled}), encoding="utf-8")
+        if panel:
+            static = root / "static"
+            static.mkdir()
+            shutil.copyfile(panel, static / "management.html")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        key = secrets.token_urlsafe(24)
+        app_key = secrets.token_urlsafe(24)
+        config = root / "config.yaml"
+        config.write_text(f"""host: "127.0.0.1"
+port: {port}
+auth-dir: {json.dumps(str(auths))}
+api-keys:
+  - {json.dumps(app_key)}
+remote-management:
+  allow-remote: false
+  secret-key: {json.dumps(key)}
+  disable-auto-update-panel: true
+logging-to-file: false
+proxy-url: http://127.0.0.1:1
+codex-api-key:
+  - api-key: {json.dumps(upstream_key)}
+    prefix: native-fixture
+    base-url: {json.dumps(upstream_url)}
+    proxy-url: direct
+    models:
+      - name: gpt-5.2
+        alias: fixture
+plugins:
+  enabled: true
+  dir: {json.dumps(str(plugins))}
+  configs:
+    {PLUGIN}:
+      enabled: true
+      page-size: 1
+""", encoding="utf-8")
+        base = f"http://127.0.0.1:{port}"
+        env = dict(os.environ)
+        for name in ("MANAGEMENT_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "MANAGEMENT_STATIC_PATH",
+                     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                     "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(name, None)
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        if panel:
+            env["MANAGEMENT_STATIC_PATH"] = str(root / "static")
+        with (root / "cpa.log").open("w+", encoding="utf-8") as log:
+            process = subprocess.Popen(
+                [str(binary), "-config", str(config)], cwd=root, env=env,
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+            try:
+                def ready():
+                    assert process.poll() is None, "CPA exited during startup"
+                    status, _, headers = request(base, "/v8/management/server/server-id", key=key)
+                    assert status == 200 and headers.get("X-CPA-VERSION") == CPA_RELEASE
+                eventually(ready)
+                yield base, key, app_key, auths, handled
+            except Exception:
+                log.seek(0)
+                # Test credentials are generated per process and are never printed.
+                print(log.read().replace(key, "[redacted]").replace(app_key, "[redacted]").replace(upstream_key, "[redacted]"))
+                raise
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def verify_plugin(base, key, app_key, auths, handled, version):
+    def loaded_status(want):
+        status, body, headers = request(base, MANAGEMENT + "/status", key=key)
+        assert status == 200 and body["version"] == version, (status, body)
+        assert body["page_size"] == want, body
+        assert body["bps_available"] is False
+        assert headers.get("Cache-Control") == "no-store"
+    assert request(base, MANAGEMENT + "/accounts")[0] == 401
+    assert request(base, MANAGEMENT + "/accounts", key="invalid-fixture-key")[0] == 401
+    eventually(lambda: loaded_status(1))
+    status, body, headers = request(base, RESOURCE)
+    assert status == 200 and b"Codex" in body
+    assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
+    assert request(base, RESOURCE + "/accounts")[0] == 404
+    path = MANAGEMENT + "/accounts"
+    status, page, _ = request(base, path, key=key)
+    assert status == 200 and page["total"] == 3 and page["page_size"] == 1, (status, page)
+    assert page["accounts"] == [{"name": "active.json", "status": "active"}], page
+    status, page, _ = request(base, path + "?q=DISABLED&status=disabled&page=99", key=key)
+    assert status == 200 and page["accounts"] == [{"name": "disabled.json", "status": "disabled"}], (status, page)
+    assert page["page"] == 1 and page["total"] == 1
+    assert request(base, path + "?page_size=101", key=key)[0] == 400
+
+    config_path = MANAGEMENT + "/config"
+    status, body, _ = request(base, config_path, key=key, method="PATCH", body={"page-size": 2})
+    assert status == 200, (status, body)
+    eventually(lambda: loaded_status(2))
+    status, body, _ = request(base, config_path, key=key, method="PATCH", body={"page-size": "bad"})
+    assert status in (200, 400, 422), (status, body)
+    loaded_status(2)
+    status, body, _ = request(base, config_path, key=key, method="PATCH", body={"page-size": 3})
+    assert status == 200, (status, body)
+    eventually(lambda: loaded_status(3))
+
+    def native_stream():
+        status, body, headers = request(
+            base, "/v1/responses", key=app_key, method="POST",
+            body={"model": "native-fixture/fixture", "input": "synthetic prompt", "stream": True},
+        )
+        assert status == 200 and headers.get_content_type() == "text/event-stream", (status, body)
+        assert b"native-stream-fixture" in body and b"response.completed" in body, body
+
+    native_stream()
+    (auths / "second.json").unlink()
+
+    def account_removed():
+        status, page, _ = request(base, path + "?page=5", key=key)
+        assert status == 200 and page["total"] == 2 and page["page"] == 1, (status, page)
+    eventually(account_removed)
+    original = {file.name: file.read_bytes() for file in auths.iterdir()}
+    status, body, _ = request(base, config_path, key=key, method="PATCH", body={"enabled": False})
+    assert status == 200, (status, body)
+
+    def disabled():
+        assert request(base, MANAGEMENT + "/status", key=key)[0] == 404
+        assert request(base, RESOURCE)[0] == 404
+    eventually(disabled)
+    native_stream()
+    assert handled == ["gpt-5.2", "gpt-5.2"], handled
+    assert {file.name: file.read_bytes() for file in auths.iterdir()} == original
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cpa", type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--plugins", type=lambda p: Path(p).resolve(), required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--panel", type=lambda p: Path(p).resolve())
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    if args.browser and not args.panel:
+        parser.error("--browser requires --panel")
+    with running_cpa(args.cpa, args.plugins, args.panel) as (base, key, app_key, auths, handled):
+        if args.browser:
+            env = {
+                **os.environ, "CPA_TEST_BASE": base, "CPA_TEST_MANAGEMENT_KEY": key
+            }
+            subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser"],
+                           env=env, check=True)
+        verify_plugin(base, key, app_key, auths, handled, args.version)
+    print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
+
+
+if __name__ == "__main__":
+    main()

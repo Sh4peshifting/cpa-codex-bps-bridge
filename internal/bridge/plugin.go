@@ -153,6 +153,7 @@ func ErrorEnvelope(code, message string) []byte {
 
 func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 	return pluginapi.ManagementRegistrationResponse{
+		Resources: resources,
 		Routes: []pluginapi.ManagementRoute{
 			{Method: http.MethodGet, Path: management + "/status"},
 			{Method: http.MethodGet, Path: management + "/accounts"},
