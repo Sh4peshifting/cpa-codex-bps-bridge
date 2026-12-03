@@ -1,0 +1,9 @@
+# Merge this block into an existing CLIProxyAPI configuration.
+# "enabled" settings belong to CPA and control plugin loading only.
+plugins:
+  enabled: true
+  dir: "plugins"
+  configs:
+    cpa-codex-bps-bridge:
+      enabled: true
+      page-size: 20
