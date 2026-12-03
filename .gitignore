@@ -1,0 +1,13 @@
+/dist/
+/.coverage/
+/playwright-report/
+/test-results/
+/node_modules/
+/.env
+/.env.*
+/auths/
+/config.yaml
+/.cache/
+*.so
+*.dll
+*.dylib
