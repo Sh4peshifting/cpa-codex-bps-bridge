@@ -64,7 +64,11 @@ jobs:
           python scripts/fetch_test_dependencies.py "$RUNNER_TEMP/cpa" --compiler "${panel[@]}"
       - name: Check Go
         run: |
-          test -z "$(gofmt -l cmd internal integration)"
+          unformatted=$(gofmt -l cmd internal integration)
+          if [[ -n $unformatted ]]; then
+            printf 'Run gofmt on:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
           go mod verify
           go vet ./...
           go test ./...

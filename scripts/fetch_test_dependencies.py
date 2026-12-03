@@ -101,7 +101,7 @@ def main():
         fetch(url, panel, "d072c8de222dae4e3d4d0469d91e432e51574ee292e6e128df23f196d39da94a")
         settings["CPA_TEST_PANEL"] = panel.resolve()
     if args.compiler and system == "windows":
-        settings["CC"] = fetch_windows_compiler(args.directory, arch).resolve()
+        settings["CC"] = fetch_windows_compiler(args.directory, arch).resolve().as_posix()
     if envfile := os.environ.get("GITHUB_ENV"):
         with Path(envfile).open("a", encoding="utf-8") as file:
             for name, value in settings.items():
