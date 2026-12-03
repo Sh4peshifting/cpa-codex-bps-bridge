@@ -60,10 +60,16 @@ test('official panel login and iframe themes and bounds at desktop and mobile wi
       await expect(frame.locator('html')).toHaveAttribute('data-theme', theme);
       await expect.poll(async () => {
         const header = await page.locator('.main-header').boundingBox();
-        const content = await frame.locator('main').boundingBox();
-        return content.y + 1 >= header.y + header.height &&
-          content.x + content.width <= viewport.width + 1;
-      }).toBe(true);
+        const heading = await frame.getByRole('heading', {level: 1}).boundingBox();
+        const actions = await page.locator('.main-header .header-actions').boundingBox();
+        const headerBottom = Math.max(header.y + header.height, actions.y + actions.height);
+        return {
+          width: viewport.width,
+          theme,
+          overlap: Math.max(0, Math.round(headerBottom - heading.y)),
+          overflow: Math.max(0, Math.round(heading.x + heading.width - viewport.width)),
+        };
+      }).toEqual({width: viewport.width, theme, overlap: 0, overflow: 0});
       expect(await frame.locator('html').evaluate((element) => (
         element.scrollWidth <= element.clientWidth
       ))).toBe(true);

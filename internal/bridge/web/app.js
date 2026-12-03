@@ -168,7 +168,10 @@ function syncPanelAppearance() {
       const updateInset = () => {
         const headerBottom = header.getBoundingClientRect().bottom;
         const actionsBottom = actions?.getBoundingClientRect().bottom ?? headerBottom;
-        const inset = Math.max(0, Math.ceil(Math.max(headerBottom, actionsBottom) - iframe.getBoundingClientRect().top));
+        // The panel fills the viewport behind its floating header. The iframe
+        // can move during the panel's route transition without resizing.
+        const top = Math.min(0, iframe.getBoundingClientRect().top);
+        const inset = Math.max(0, Math.ceil(Math.max(headerBottom, actionsBottom) - top)) + 8;
         document.documentElement.style.setProperty('--panel-inset-top', `${inset}px`);
       };
       const observer = new ResizeObserver(updateInset);
