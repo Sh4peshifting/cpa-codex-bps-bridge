@@ -4,7 +4,7 @@
 | --- | --- |
 | Linux amd64 | 官方 CPA v8.1.14 动态库加载、热配置、停用，原生 Responses 流经本地模拟 Codex 上游。已检查 Linux 安装包使用的 GLIBC 符号版本。 |
 | Linux arm64、macOS amd64/arm64、Windows amd64/arm64 | 需要对应平台上的原生构建、加载和生命周期测试。当前发布矩阵只有 Linux amd64。 |
-| 管理面板 v1.29.5 | Chromium 验证真实面板插件菜单、自动和手动登录、密钥错误与退出、桌面和移动端尺寸、明暗主题、分页与搜索。 |
+| 管理面板 v1.29.5 | Chromium 验证真实面板插件菜单、自动和手动登录、密钥错误与退出、桌面和移动端尺寸、明暗主题、分页与搜索，并通过原生配置弹窗验证分页设置热生效。 |
 | Cloudflare Access | 浏览器测试模拟 HTML 登录页、HttpOnly 会话 Cookie 和跨源 302。真实 Access 部署尚未验证。 |
 | CPA 早期及未来版本、no-plugin 构建 | 除 v8.1.14 外未声明兼容。注册检查原生 C ABI 1 和管理 schema 6 及以上，no-plugin 构建不能加载。 |
 

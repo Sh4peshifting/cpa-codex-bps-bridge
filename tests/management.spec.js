@@ -75,6 +75,21 @@ test('official panel login and iframe themes and bounds at desktop and mobile wi
   await separate.goto(base + resource);
   await expect(separate.getByText('active.json', {exact: true})).toBeVisible();
 
+  await page.setViewportSize({width: 1280, height: 850});
+  await page.goto(base + '/management.html#/plugins');
+  for (const size of [2, 1]) {
+    await page.getByRole('button', {name: 'Edit config', exact: true}).click();
+    await page.getByLabel('page-size', {exact: true}).fill(String(size));
+    await page.getByRole('button', {name: 'Save', exact: true}).click();
+    await expect(page.getByLabel('page-size', {exact: true})).toBeHidden();
+    await expect.poll(async () => {
+      const response = await page.request.get(base + management + '/status', {
+        headers: {Authorization: `Bearer ${key}`},
+      });
+      return (await response.json()).page_size;
+    }).toBe(size);
+  }
+
   await page.evaluate(() => localStorage.removeItem('isLoggedIn'));
   await expect(separate.getByLabel('管理密钥')).toBeVisible();
   await expect(separate.getByText('active.json', {exact: true})).toBeHidden();
