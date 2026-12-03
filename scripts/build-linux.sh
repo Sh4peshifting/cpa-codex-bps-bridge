@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 || "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" != 'linux/amd64' ]]; then
-  printf 'Usage on Linux amd64: %s OUTPUT_DIR X.Y.Z [PREVIOUS_OUTPUT_DIR]\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 3 || $(go env GOHOSTOS) != linux ]]; then
+  printf 'Usage on Linux: %s OUTPUT_DIR X.Y.Z [PREVIOUS_OUTPUT_DIR]\n' "$0" >&2
   exit 2
 fi
 version=$2
@@ -16,7 +16,11 @@ previous=''
 if [[ $# -eq 3 ]]; then
   previous=$(mkdir -p "$3" && cd "$3" && pwd)
 fi
-image='quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551'
+case "$(go env GOHOSTARCH)" in
+  amd64) image='quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551' ;;
+  arm64) image='quay.io/pypa/manylinux2014_aarch64@sha256:d89ab181c09f5a25372e3c4afa0e2d08e17f0a9feb5d94d94194b5fd9f5dcace' ;;
+  *) printf 'Unsupported Linux architecture\n' >&2; exit 2 ;;
+esac
 cd "$root"
 go mod download
 docker_args=(

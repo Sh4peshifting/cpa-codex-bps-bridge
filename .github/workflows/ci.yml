@@ -11,8 +11,21 @@ permissions:
 
 jobs:
   validate:
-    name: Test and package / Linux amd64
-    runs-on: ubuntu-24.04
+    name: Test and package / ${{ matrix.system }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: linux, arch: amd64, runner: ubuntu-24.04, browser: true}
+          - {system: linux, arch: arm64, runner: ubuntu-24.04-arm, browser: false}
+          - {system: darwin, arch: amd64, runner: macos-15-intel, browser: false}
+          - {system: darwin, arch: arm64, runner: macos-15, browser: false}
+          - {system: windows, arch: amd64, runner: windows-latest, browser: false}
+          - {system: windows, arch: arm64, runner: windows-11-arm, browser: false}
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -23,7 +36,11 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: go.mod
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        if: matrix.browser
         with:
           node-version: '24.22.3'
           cache: npm
@@ -38,47 +55,36 @@ jobs:
             version=${GITHUB_REF_NAME#v}
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - name: Check Go and frontend
+      - name: Prepare checksum-verified native tools
         env:
-          CGO_ENABLED: '1'
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          panel=()
+          if [[ $BROWSER == true ]]; then panel+=(--panel); fi
+          python scripts/fetch_test_dependencies.py "$RUNNER_TEMP/cpa" --compiler "${panel[@]}"
+      - name: Check Go
         run: |
           test -z "$(gofmt -l cmd internal integration)"
           go mod verify
           go vet ./...
+          go test ./...
+      - name: Check frontend and install browser
+        if: matrix.browser
+        run: |
           go test -race ./...
           npm ci
           npm run lint
           npm test
-      - name: Prepare verified CPA and browser
-        run: |
-          bash scripts/fetch-test-host.sh "$RUNNER_TEMP/cpa"
           npx --no-install playwright install --with-deps chromium
-      - name: Build, verify and install release archives
+      - name: Verify packages and load the native plugin
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [[ $VERSION == 0.0.0 ]]; then
-            bash scripts/build-linux.sh dist/lib "$VERSION"
-          else
-            bash scripts/build-linux.sh dist/lib "$VERSION" dist/previous-lib
-          fi
-          python3 scripts/package.py package --dir dist/release --version "$VERSION" --platform linux/amd64 --library dist/lib/cpa-codex-bps-bridge.so
-          python3 scripts/package.py checksums --dir dist/release --version "$VERSION" --platform linux/amd64
-          python3 scripts/package.py verify --dir dist/release --version "$VERSION" --platform linux/amd64
-          test_args=()
-          if [[ $VERSION != 0.0.0 ]]; then
-            python3 scripts/package.py package --dir dist/previous --version 0.0.0 --platform linux/amd64 --library dist/previous-lib/cpa-codex-bps-bridge.so
-            python3 scripts/package.py checksums --dir dist/previous --version 0.0.0 --platform linux/amd64
-            test_args=(-previous "$PWD/dist/previous")
-          fi
-          go test ./integration -run '^TestStoreInstall$' -count=1 -args -packages "$PWD/dist/release" -version "$VERSION" -install "$PWD/dist/installed" "${test_args[@]}"
-      - name: Load the installed plugin in CPA and test the official panel
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          python3 scripts/cpa_smoke.py --cpa "$RUNNER_TEMP/cpa/cli-proxy-api" --plugins dist/installed --version "$VERSION" --panel "$RUNNER_TEMP/cpa/management.html" --browser
+          panel=()
+          if [[ -n ${CPA_TEST_PANEL:-} ]]; then panel=(--panel "$CPA_TEST_PANEL"); fi
+          python scripts/test_platform.py --dir dist --version "$VERSION" --cpa "$CPA_TEST_BINARY" "${panel[@]}"
       - name: Save verified ZIP and checksum
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && matrix.browser
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: verified-release

@@ -20,7 +20,7 @@ npm run lint
 npm test
 npx playwright install chromium
 
-bash scripts/fetch-test-host.sh dist/test-host
+python3 scripts/fetch_test_dependencies.py dist/test-host --panel
 bash scripts/build-linux.sh dist/lib 0.0.1 dist/previous-lib
 python3 scripts/package.py package --dir dist/release --version 0.0.1 \
   --platform linux/amd64 --library dist/lib/cpa-codex-bps-bridge.so
