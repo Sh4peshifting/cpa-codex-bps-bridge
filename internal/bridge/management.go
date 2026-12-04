@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -16,8 +17,15 @@ import (
 )
 
 type account struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
+	Name      string      `json:"name"`
+	Status    string      `json:"status"`
+	AuthIndex string      `json:"auth_index,omitempty"`
+	BPS       *accountBPS `json:"bps,omitempty"`
+}
+
+type accountBPS struct {
+	State   string     `json:"state"`
+	Expires *time.Time `json:"expires_at,omitempty"`
 }
 
 type accountPage struct {
@@ -36,6 +44,9 @@ type pageQuery struct {
 }
 
 func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
+	if req.Method == http.MethodPost && strings.HasPrefix(req.Path, management+"/bps/") {
+		return p.binding(req)
+	}
 	if req.Method != http.MethodGet {
 		return managementError(http.StatusMethodNotAllowed, "method_not_allowed")
 	}
@@ -44,13 +55,19 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 	}
 	switch req.Path {
 	case management + "/status":
+		cfg := p.settings.Load()
+		status := "bps_disabled"
+		if cfg.enabled {
+			status = "bps_enabled"
+		}
 		return managementJSON(http.StatusOK, map[string]any{
 			"version": p.version, "tested_host": testedHost,
-			"bps_available": false, "bps_status": "post_selection_executor_unavailable",
-			"page_size": p.settings.Load().pageSize,
+			"bps_available": cfg.enabled, "bps_status": status,
+			"bps_configured": cfg.configured(), "page_size": cfg.pageSize,
 		})
 	case management + "/accounts":
-		query, err := parsePageQuery(req.Query, p.settings.Load().pageSize)
+		cfg := p.settings.Load()
+		query, err := parsePageQuery(req.Query, cfg.pageSize)
 		if err != nil {
 			return managementError(http.StatusBadRequest, err.Error())
 		}
@@ -58,14 +75,22 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		if err != nil {
 			return managementError(http.StatusServiceUnavailable, "host_auth_list_unavailable")
 		}
-		return managementJSON(http.StatusOK, paginate(entries, query))
+		page := paginate(entries, query)
+		if cfg.configured() {
+			p.populateBPS(cfg, entries, &page)
+		} else {
+			for i := range page.Accounts {
+				page.Accounts[i].AuthIndex = ""
+			}
+		}
+		return managementJSON(http.StatusOK, page)
 	default:
 		return managementError(http.StatusNotFound, "not_found")
 	}
 }
 
 func (p *Plugin) authFiles() ([]pluginapi.HostAuthFileEntry, error) {
-	raw, err := p.callHost(pluginabi.MethodHostAuthList)
+	raw, err := p.callHost(pluginabi.MethodHostAuthList, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +162,7 @@ func paginate(entries []pluginapi.HostAuthFileEntry, q pageQuery) accountPage {
 		if (q.status != "" && status != q.status) || !strings.Contains(sortName, q.search) {
 			continue
 		}
-		rows = append(rows, row{account{Name: entry.Name, Status: status}, entry.ID, sortName})
+		rows = append(rows, row{account{Name: entry.Name, Status: status, AuthIndex: entry.AuthIndex}, entry.ID, sortName})
 	}
 	slices.SortFunc(rows, func(a, b row) int {
 		return cmp.Or(cmp.Compare(a.sortName, b.sortName), cmp.Compare(a.Name, b.Name),
@@ -156,6 +181,38 @@ func paginate(entries []pluginapi.HostAuthFileEntry, q pageQuery) accountPage {
 		accounts = append(accounts, row.account)
 	}
 	return accountPage{Accounts: accounts, Page: page, PageSize: q.pageSize, Total: total, Pages: pages}
+}
+
+func (p *Plugin) populateBPS(cfg *settings, entries []pluginapi.HostAuthFileEntry, page *accountPage) {
+	files := make(map[string]string)
+	for _, entry := range entries {
+		if entry.Provider == provider && entry.Source == "file" && !entry.RuntimeOnly {
+			files[entry.Name] = entry.AuthIndex
+		}
+	}
+	for i := range page.Accounts {
+		account := &page.Accounts[i]
+		info := &accountBPS{State: "unbound"}
+		account.BPS = info
+		index := files[credentialFilename(account.AuthIndex)]
+		if index == "" {
+			continue
+		}
+		cred, err := p.credentialByIndex(index, account.AuthIndex)
+		if err != nil {
+			info.State = "unavailable"
+			continue
+		}
+		info.Expires = &cred.Expires
+		switch {
+		case !cred.Expires.After(time.Now()) || !cred.matchesSettings(cfg):
+			info.State = "expired"
+		case cred.Disabled:
+			info.State = "disabled"
+		default:
+			info.State = "enabled"
+		}
+	}
 }
 
 func fileStatus(entry pluginapi.HostAuthFileEntry) string {

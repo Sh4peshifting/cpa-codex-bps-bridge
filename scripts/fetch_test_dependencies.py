@@ -12,16 +12,16 @@ import time
 import urllib.request
 import zipfile
 
-CPA_VERSION = "8.1.14"
+CPA_VERSION = "8.1.15"
 PANEL_VERSION = "1.29.5"
 LLVM_MINGW_VERSION = "20261202"
 SOURCES = {
-    ("linux", "amd64"): ("amd64", "6382a2064ba35678fedb501512f82f553adcaa8c02cafbd57c52cfcdd847d9f6"),
-    ("linux", "arm64"): ("aarch64", "3f601ef3aca32084075572ed590cc16b967aad1bf4918d29fdc9740379545baa"),
-    ("darwin", "amd64"): ("amd64", "3edb28dcbd4a08f126d3f73a910ffa689ba9e91224ed0d76ceee7988f8762391"),
-    ("darwin", "arm64"): ("aarch64", "f7fc2bd57ce0e7f7b73712eecd16185fab0361c3c8708a202ad26016004c2f0e"),
-    ("windows", "amd64"): ("amd64", "21b311e27087cb39ec7402727695008ea71e54b4f666c3ff73b9695ae7071461"),
-    ("windows", "arm64"): ("aarch64", "57e1fd45bfbdef42e9c2137f3bd183225d7798680f842b5ed4532bbbb608a533"),
+    ("linux", "amd64"): ("amd64", "7df6aaf5a9bb31d0dd7b1504ef8698324a838dfb659811900f7e38c89af940ac"),
+    ("linux", "arm64"): ("aarch64", "522a0aa3b7a9e97eb5e688acfebb3e17b1935d783a9622416f788c7d8b37971b"),
+    ("darwin", "amd64"): ("amd64", "dc770ff9a08d7a68050b4564a5281f29d00a23b6e2e7bfcb506a55f20fd9a616"),
+    ("darwin", "arm64"): ("aarch64", "88ad1563ce06045fa66695b74cfed5970347026b628b7c16eecc0ec8c812791d"),
+    ("windows", "amd64"): ("amd64", "ef88332087e24b087fb52ca9a41ed8ed50f86799e1d9d4b3e6b04e371cfc3921"),
+    ("windows", "arm64"): ("aarch64", "d31ce837f1810c81289c3e767c8a86b7a0071bf9fc6d7dd83880f7f118ed732a"),
 }
 WINDOWS_TOOLCHAINS = {
     "amd64": ("x86_64", "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158"),

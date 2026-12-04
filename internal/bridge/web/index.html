@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>CPA Codex BPS Bridge</h1>
-    <p class="notice">当前宿主接口不支持在选中 Codex 账号后切换至 BPS。此版本提供认证文件诊断。</p>
+    <p class="notice">BPS 使用专用 CPA Key 和独立授权。客户端可继续使用原来的模型名。</p>
     <p id="message" role="status" aria-live="polite">正在检查 CPA 管理登录状态…</p>
     <button id="restore-access" class="primary" type="button" hidden>重新登录 Cloudflare Access</button>
 
@@ -47,11 +47,18 @@
         </div>
         <button class="primary" type="submit">查询</button>
       </form>
+      <section id="device-flow" class="notice" hidden>
+        <h2>BPS 设备码授权</h2>
+        <p>在服务方的授权页输入代码 <strong id="device-code"></strong>，完成后回到此页。</p>
+        <a id="verify-link" target="_blank" rel="noopener noreferrer">打开授权页面</a>
+        <button id="cancel-binding" type="button">关闭</button>
+      </section>
       <table>
         <thead>
           <tr>
             <th scope="col">文件名</th>
             <th scope="col" class="status-column" title="状态来自 CPA 的原生 Codex 认证管理。">原生状态</th>
+            <th scope="col" id="bps-column" hidden>BPS 授权</th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>

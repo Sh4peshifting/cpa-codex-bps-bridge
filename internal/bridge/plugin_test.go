@@ -49,8 +49,8 @@ func TestLifecycle(t *testing.T) {
 	}
 	meta := decode[registration](t, good.Result)
 	if meta.Metadata.Version != "0.3.2" || meta.Metadata.Author != "Sh4peshifting" ||
-		meta.Metadata.GitHubRepository != Repository || meta.SchemaVersion != 6 ||
-		len(meta.Capabilities) != 1 || !meta.Capabilities["management_api"] {
+		meta.Metadata.GitHubRepository != Repository || meta.SchemaVersion != 11 ||
+		meta.Capabilities["management_api"] != true {
 		t.Fatalf("registration: %+v", meta)
 	}
 	changed := lifecycle(t, p, pluginabi.MethodPluginReconfigure, 11, "page-size: 7\n")
@@ -106,7 +106,7 @@ func TestManagementDispatch(t *testing.T) {
 	}, {
 		Name: "other.json", Provider: "another", Source: "file",
 	}}
-	p := New("0.0.0", func(method string) ([]byte, error) {
+	p := New("0.0.0", func(method string, _ []byte) ([]byte, error) {
 		if method != pluginabi.MethodHostAuthList {
 			t.Fatalf("unexpected callback %s", method)
 		}
@@ -118,8 +118,8 @@ func TestManagementDispatch(t *testing.T) {
 	page := decode[accountPage](t, res.Body)
 	if res.StatusCode != 200 || res.Headers.Get("Cache-Control") != "no-store" ||
 		page.Total != 3 || page.Pages != 2 || len(page.Accounts) != 2 ||
-		page.Accounts[0] != (account{"A.json", "unavailable"}) ||
-		page.Accounts[1] != (account{"a.json", "disabled"}) {
+		page.Accounts[0] != (account{Name: "A.json", Status: "unavailable"}) ||
+		page.Accounts[1] != (account{Name: "a.json", Status: "disabled"}) {
 		t.Fatalf("first page: %+v", page)
 	}
 	req.Query.Set("page", "99")
@@ -147,7 +147,7 @@ func TestManagementDispatch(t *testing.T) {
 
 func TestManagementErrors(t *testing.T) {
 	calls := 0
-	p := New("0.0.0", func(string) ([]byte, error) {
+	p := New("0.0.0", func(string, []byte) ([]byte, error) {
 		calls++
 		return ErrorEnvelope("callback_error", "raw private error"), nil
 	})

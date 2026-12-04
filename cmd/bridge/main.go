@@ -11,7 +11,6 @@ import (
 	"unsafe"
 
 	"github.com/Sh4peshifting/cpa-codex-bps-bridge/internal/bridge"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 )
 
 const (
@@ -23,11 +22,6 @@ var version = "0.0.0"
 var plugin = bridge.New(version, callHost)
 
 func main() {}
-
-//export cliproxy_plugin_init
-func cliproxy_plugin_init(host *C.cliproxy_host_api, api *C.cliproxy_plugin_api) C.int {
-	return C.bridge_init(host, api, C.uint32_t(pluginabi.ABIVersion))
-}
 
 //export cliproxyPluginCall
 func cliproxyPluginCall(method *C.char, request *C.uint8_t, length C.size_t, response *C.cliproxy_buffer) (code C.int) {
@@ -54,24 +48,21 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, length C.size_t, res
 	return 0
 }
 
-//export cliproxyPluginFree
-func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
-	C.free(ptr)
-}
-
-//export cliproxyPluginShutdown
-func cliproxyPluginShutdown() {}
-
 func writeResponse(response *C.cliproxy_buffer, body []byte) {
 	response.ptr = C.CBytes(body)
 	response.len = C.size_t(len(body))
 }
 
-func callHost(method string) ([]byte, error) {
+func callHost(method string, body []byte) ([]byte, error) {
 	name := C.CString(method)
 	defer C.free(unsafe.Pointer(name))
+	var request unsafe.Pointer
+	if len(body) > 0 {
+		request = C.CBytes(body)
+		defer C.free(request)
+	}
 	var response C.cliproxy_buffer
-	code := C.bridge_host_call(name, &response)
+	code := C.bridge_host_call(name, (*C.uint8_t)(request), C.size_t(len(body)), &response)
 	defer C.bridge_host_free(response)
 	if code != 0 || response.ptr == nil || response.len == 0 || response.len > maxHostBytes {
 		return nil, errors.New("host callback unavailable")

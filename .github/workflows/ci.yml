@@ -13,6 +13,7 @@ jobs:
   validate:
     name: Test and package / ${{ matrix.system }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.system == 'darwin' }}
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +22,8 @@ jobs:
           - {system: linux, arch: arm64, runner: ubuntu-24.04-arm, browser: false}
           - {system: windows, arch: amd64, runner: windows-latest, browser: false}
           - {system: windows, arch: arm64, runner: windows-11-arm, browser: false}
+          - {system: darwin, arch: amd64, runner: macos-15-intel, browser: false}
+          - {system: darwin, arch: arm64, runner: macos-latest, browser: false}
     defaults:
       run:
         shell: bash
@@ -91,7 +94,7 @@ jobs:
           if [[ -n ${CPA_TEST_PANEL:-} ]]; then panel=(--panel "$CPA_TEST_PANEL"); fi
           python scripts/test_platform.py --dir dist --version "$VERSION" --cpa "$CPA_TEST_BINARY" "${panel[@]}"
       - name: Save verified ZIP
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && matrix.system != 'darwin'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: verified-release-${{ matrix.system }}-${{ matrix.arch }}

@@ -2,13 +2,12 @@ package bridge
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -17,19 +16,19 @@ const (
 	Repository     = "https://github.com/Sh4peshifting/cpa-codex-bps-bridge"
 	management     = "/v0/management/plugins/" + ID
 	resource       = "/v0/resource/plugins/" + ID
-	testedHost     = "v8.1.14"
+	testedHost     = "v8.1.15"
 	defaultPerPage = 20
 	maxPerPage     = 100
 )
 
 type Plugin struct {
-	version  string
-	callHost func(string) ([]byte, error)
-	settings atomic.Pointer[settings]
-}
-
-type settings struct {
-	pageSize int
+	version    string
+	callHost   func(string, []byte) ([]byte, error)
+	settings   atomic.Pointer[settings]
+	bindingMu  sync.Mutex
+	logins     map[string]*loginState
+	active     chan struct{}
+	dispatched sync.Map
 }
 
 type envelope struct {
@@ -51,12 +50,12 @@ type lifecycleRequest struct {
 type registration struct {
 	SchemaVersion uint32             `json:"schema_version"`
 	Metadata      pluginapi.Metadata `json:"metadata"`
-	Capabilities  map[string]bool    `json:"capabilities"`
+	Capabilities  map[string]any     `json:"capabilities"`
 }
 
-func New(version string, callHost func(string) ([]byte, error)) *Plugin {
-	p := &Plugin{version: version, callHost: callHost}
-	p.settings.Store(&settings{pageSize: defaultPerPage})
+func New(version string, callHost func(string, []byte) ([]byte, error)) *Plugin {
+	p := &Plugin{version: version, callHost: callHost, logins: make(map[string]*loginState), active: make(chan struct{}, 64)}
+	p.settings.Store(&settings{pageSize: defaultPerPage, timeoutSeconds: 120})
 	return p
 }
 
@@ -80,7 +79,7 @@ func (p *Plugin) Call(method string, body []byte) []byte {
 		}
 		return success(p.manage(req))
 	default:
-		return ErrorEnvelope("unknown_method", "plugin does not implement this method")
+		return p.providerCall(method, body)
 	}
 }
 
@@ -89,9 +88,9 @@ func (p *Plugin) configure(body []byte) []byte {
 	if json.Unmarshal(body, &req) != nil {
 		return ErrorEnvelope("invalid_config", "invalid lifecycle request")
 	}
-	const schema = pluginabi.SchemaVersionRawManagementResponse
+	const schema = pluginabi.SchemaVersionSchedulerPickCancel
 	if req.SchemaVersion < schema {
-		return ErrorEnvelope("unsupported_host", "CLIProxyAPI must support plugin management JSON schema 6 or newer")
+		return ErrorEnvelope("unsupported_host", "CLIProxyAPI must support plugin RPC schema 11 or newer")
 	}
 	cfg, err := parseSettings(req.ConfigYAML)
 	if err != nil {
@@ -110,31 +109,22 @@ func (p *Plugin) configure(body []byte) []byte {
 				Type:        pluginapi.ConfigFieldTypeInteger,
 				Default:     defaultPerPage,
 				Description: "Codex 诊断列表的默认每页数量，1 至 100。保存后对下一次列表请求生效。",
+			}, {
+				Name: "bps-enabled", Type: pluginapi.ConfigFieldTypeBoolean, Default: false,
+				Description: "开放使用专用 CPA Key 的 BPS 请求。启用前需要配置服务方授权的端点、客户端和模型。",
+			}, {
+				Name: "bps-timeout-seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: 120,
+				Description: "单次 BPS 请求的总超时，5 至 600 秒。",
 			}},
 		},
-		Capabilities: map[string]bool{"management_api": true},
+		Capabilities: map[string]any{
+			"management_api": true, "frontend_auth_provider": true, "frontend_auth_provider_omit_body": true,
+			"model_router": true, "request_interceptor": true, "request_interceptor_omit_body_before": true,
+			"request_interceptor_omit_body_after": true, "request_lifecycle_plugin": true, "auth_provider": true, "model_provider": true,
+			"executor": true, "executor_model_scope": "oauth",
+			"executor_input_formats": []string{responses}, "executor_output_formats": []string{responses},
+		},
 	})
-}
-
-func parseSettings(raw []byte) (settings, error) {
-	cfg := settings{pageSize: defaultPerPage}
-	var fields map[string]yaml.Node
-	if err := yaml.Unmarshal(raw, &fields); err != nil {
-		return cfg, errors.New("plugin configuration must be a YAML mapping")
-	}
-	if size, ok := fields["page-size"]; ok {
-		if size.ShortTag() != "!!int" || size.Decode(&cfg.pageSize) != nil ||
-			cfg.pageSize < 1 || cfg.pageSize > maxPerPage {
-			return cfg, errors.New("page-size must be an integer from 1 to 100")
-		}
-	}
-	if enabled, ok := fields["bps-enabled"]; ok {
-		var value bool
-		if enabled.ShortTag() != "!!bool" || enabled.Decode(&value) != nil || value {
-			return cfg, errors.New("BPS execution requires a CLIProxyAPI post-selection executor capability")
-		}
-	}
-	return cfg, nil
 }
 
 func success(value any) []byte {
@@ -157,6 +147,10 @@ func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 		Routes: []pluginapi.ManagementRoute{
 			{Method: http.MethodGet, Path: management + "/status"},
 			{Method: http.MethodGet, Path: management + "/accounts"},
+			{Method: http.MethodPost, Path: management + "/bps/start"},
+			{Method: http.MethodPost, Path: management + "/bps/poll"},
+			{Method: http.MethodPost, Path: management + "/bps/toggle"},
+			{Method: http.MethodPost, Path: management + "/bps/unbind"},
 		},
 	}
 }

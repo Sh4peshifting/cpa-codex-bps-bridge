@@ -1,0 +1,156 @@
+package bridge
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+type accountIdentity struct {
+	Account   string `json:"account_id"`
+	User      string `json:"user_id"`
+	Workspace string `json:"workspace_id"`
+}
+
+func (id accountIdentity) complete() bool {
+	return id.Account != "" && id.User != "" && id.Workspace != ""
+}
+
+type credential struct {
+	Type       string          `json:"type"`
+	BoundIndex string          `json:"codex_auth_index"`
+	Identity   accountIdentity `json:"identity"`
+	Token      string          `json:"access_token"`
+	ClientID   string          `json:"client_id"`
+	Audience   string          `json:"audience"`
+	Issuer     string          `json:"introspection_endpoint"`
+	Endpoint   string          `json:"websocket_endpoint"`
+	Expires    time.Time       `json:"expires_at"`
+	ProxyURL   string          `json:"proxy_url,omitempty"`
+	Disabled   bool            `json:"disabled"`
+}
+
+func parseCredential(raw []byte) (credential, bool) {
+	var cred credential
+	err := json.Unmarshal(raw, &cred)
+	return cred, err == nil && cred.Type == provider && cred.BoundIndex != "" &&
+		cred.Identity.complete() && cred.Token != "" && !cred.Expires.IsZero()
+}
+
+func (cred credential) matchesSettings(cfg *settings) bool {
+	return cfg.configured() && cred.ClientID == cfg.clientID && cred.Audience == cfg.audience &&
+		cred.Issuer == cfg.introspect && cred.Endpoint == cfg.websocket
+}
+
+func credentialFilename(authIndex string) string {
+	sum := sha256.Sum256([]byte(authIndex))
+	return provider + "-" + hex.EncodeToString(sum[:16]) + ".json"
+}
+
+func hostResult[T any](p *Plugin, method string, request any) (T, error) {
+	var result T
+	var body []byte
+	if request != nil {
+		var err error
+		body, err = json.Marshal(request)
+		if err != nil {
+			return result, err
+		}
+	}
+	raw, err := p.callHost(method, body)
+	if err != nil {
+		return result, err
+	}
+	var env envelope
+	if json.Unmarshal(raw, &env) != nil || !env.OK || len(env.Result) == 0 {
+		return result, errors.New("CPA host callback failed")
+	}
+	if err := json.Unmarshal(env.Result, &result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func (p *Plugin) codexIdentity(index string) (accountIdentity, string, error) {
+	req := pluginapi.HostAuthGetRequest{AuthIndex: index}
+	runtime, err := hostResult[pluginapi.HostAuthGetRuntimeResponse](p, pluginabi.MethodHostAuthGetRuntime, req)
+	if err != nil || runtime.Auth.Provider != "codex" || runtime.Auth.RuntimeOnly ||
+		runtime.Auth.Disabled || runtime.Auth.Status == "disabled" || runtime.Auth.Source != "file" {
+		return accountIdentity{}, "", errors.New("bound Codex account is missing or disabled")
+	}
+	physical, err := hostResult[pluginapi.HostAuthGetResponse](p, pluginabi.MethodHostAuthGet, req)
+	if err != nil {
+		return accountIdentity{}, "", errors.New("bound Codex identity is unavailable")
+	}
+
+	// The host's own credential file is the enrolled account reference. Decode
+	// identity fields only, without ever using its bearer token for BPS.
+	var file struct {
+		Type      string `json:"type"`
+		IDToken   string `json:"id_token"`
+		AccountID string `json:"account_id"`
+		ProxyURL  string `json:"proxy_url"`
+	}
+	if json.Unmarshal(physical.JSON, &file) != nil || file.Type != "codex" {
+		return accountIdentity{}, "", errors.New("invalid Codex file reference")
+	}
+	id := identityFromCodexFile(file.IDToken, file.AccountID)
+	if !id.complete() || !validProxy(file.ProxyURL) {
+		return accountIdentity{}, "", errors.New("Codex account, user, workspace or proxy could not be verified")
+	}
+	return id, file.ProxyURL, nil
+}
+
+func validProxy(raw string) bool {
+	if raw == "" || raw == "direct" {
+		return true
+	}
+	proxy, err := url.Parse(raw)
+	return err == nil && proxy.Hostname() != "" && proxy.Path == "" && proxy.RawQuery == "" &&
+		proxy.Fragment == "" && (proxy.Scheme == "http" || proxy.Scheme == "https" || proxy.Scheme == "socks5" || proxy.Scheme == "socks5h")
+}
+
+func (p *Plugin) writeCredential(cred credential) error {
+	payload, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	_, err = hostResult[pluginapi.HostAuthSaveResponse](p, pluginabi.MethodHostAuthSave, pluginapi.HostAuthSaveRequest{
+		Name: credentialFilename(cred.BoundIndex), JSON: payload,
+	})
+	return err
+}
+
+func (p *Plugin) credentialFor(index string) (credential, error) {
+	entries, err := p.authFiles()
+	if err != nil {
+		return credential{}, err
+	}
+	name := credentialFilename(index)
+	for _, entry := range entries {
+		if entry.Provider != provider || entry.Name != name || entry.Source != "file" || entry.RuntimeOnly {
+			continue
+		}
+		return p.credentialByIndex(entry.AuthIndex, index)
+	}
+	return credential{}, errors.New("BPS credential is not bound")
+}
+
+func (p *Plugin) credentialByIndex(index, bound string) (credential, error) {
+	doc, err := hostResult[pluginapi.HostAuthGetResponse](p, pluginabi.MethodHostAuthGet,
+		pluginapi.HostAuthGetRequest{AuthIndex: index})
+	if err != nil {
+		return credential{}, err
+	}
+	cred, valid := parseCredential(doc.JSON)
+	if !valid || cred.BoundIndex != bound {
+		return credential{}, errors.New("invalid BPS binding")
+	}
+	return cred, nil
+}

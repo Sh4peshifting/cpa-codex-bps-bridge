@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import http.client
 import http.server
 import json
@@ -18,10 +19,12 @@ import time
 import urllib.error
 import urllib.request
 
+from bps_fixture import AUDIENCE, CLIENT_ID, IDENTITY, codex_id_token, mock_bps
+
 PLUGIN = "cpa-codex-bps-bridge"
 MANAGEMENT = f"/v0/management/plugins/{PLUGIN}"
 RESOURCE = f"/v0/resource/plugins/{PLUGIN}/index.html"
-CPA_RELEASE = "8.1.14"
+CPA_RELEASE = "8.1.15"
 
 
 def request(base, path, *, key=None, method="GET", body=None):
@@ -108,7 +111,8 @@ def running_cpa(binary, plugins, panel=None):
         root = Path(temp)
         auths = root / "auths"
         auths.mkdir()
-        fixture = {"type": "codex", "email": "fixture@example.invalid", "expired": "2099-01-01T00:00:00Z"}
+        fixture = {"type": "codex", "email": "fixture@example.invalid", "expired": "2099-01-01T00:00:00Z",
+                   "account_id": IDENTITY["account_id"], "id_token": codex_id_token(), "proxy_url": "direct"}
         for name, disabled in (("active.json", False), ("disabled.json", True), ("second.json", False)):
             (auths / name).write_text(json.dumps({**fixture, "disabled": disabled}), encoding="utf-8")
         if panel:
@@ -232,7 +236,36 @@ def verify_plugin(base, key, app_key, auths, handled, version):
         status, page, _ = request(base, path + "?page=5", key=key)
         assert status == 200 and page["total"] == 2 and page["page"] == 1, (status, page)
     eventually(account_removed)
-    original = {file.name: file.read_bytes() for file in auths.iterdir()}
+    bps_key = secrets.token_urlsafe(32)
+    settings = {
+        "bps-enabled": True,
+        "bps-key-sha256": hashlib.sha256(bps_key.encode()).hexdigest(),
+        "bps-models": ["fixture"],
+        "bps-websocket-url": "wss://127.0.0.1:1/responses",
+        "bps-device-url": "https://127.0.0.1:1/device",
+        "bps-token-url": "https://127.0.0.1:1/token",
+        "bps-introspection-url": "https://127.0.0.1:1/introspect",
+        "bps-client-id": "fixture-client",
+        "bps-audience": "fixture-audience",
+    }
+    status, body, _ = request(base, config_path, key=key, method="PATCH", body=settings)
+    assert status == 200, (status, body)
+
+    def route_ready():
+        status, body, _ = request(base, MANAGEMENT + "/status", key=key)
+        assert status == 200 and body["bps_available"] is True
+    eventually(route_ready)
+    same_name = {"model": "fixture", "input": "synthetic prompt", "stream": True}
+    status, body, _ = request(base, "/v1/responses", key=app_key, method="POST", body=same_name)
+    assert status == 200 and b"native-stream-fixture" in body, (status, body)
+    status, body, _ = request(base, "/v1/responses", key=bps_key, method="POST", body=same_name)
+    assert status == 503 and "bps_provider_unavailable" in json.dumps(body), (status, body)
+    status, body, _ = request(base, "/v1/responses", key=bps_key, method="POST",
+                              body={**same_name, "model": "unsupported"})
+    assert status == 400 and body["error"]["code"] == "model_not_found", (status, body)
+    assert request(base, MANAGEMENT + "/bps/start", key=bps_key, method="POST",
+                   body={"auth_index": "fixture"})[0] == 401
+    original = {file.name: file.read_bytes() for file in auths.glob("*.json")}
     status, body, _ = request(base, config_path, key=key, method="PATCH", body={"enabled": False})
     assert status == 200, (status, body)
 
@@ -241,8 +274,72 @@ def verify_plugin(base, key, app_key, auths, handled, version):
         assert request(base, RESOURCE)[0] == 404
     eventually(disabled)
     native_stream()
-    assert handled == ["gpt-5.2", "gpt-5.2"], handled
-    assert {file.name: file.read_bytes() for file in auths.iterdir()} == original
+    assert request(base, "/v1/responses", key=bps_key, method="POST", body=same_name)[0] == 401
+    assert handled == ["gpt-5.2", "gpt-5.2", "gpt-5.2"], handled
+    assert {file.name: file.read_bytes() for file in auths.glob("*.json")} == original
+
+
+
+def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch):
+    bps_key = secrets.token_urlsafe(32)
+    config = {
+        "bps-enabled": True,
+        "bps-key-sha256": hashlib.sha256(bps_key.encode()).hexdigest(),
+        "bps-models": ["fixture"],
+        "bps-websocket-url": f"wss://{origin}/responses",
+        "bps-device-url": f"https://{origin}/device",
+        "bps-token-url": f"https://{origin}/token",
+        "bps-introspection-url": f"https://{origin}/introspect",
+        "bps-client-id": CLIENT_ID,
+        "bps-audience": AUDIENCE,
+    }
+    assert request(base, MANAGEMENT + "/config", key=management_key, method="PATCH", body=config)[0] == 200
+
+    def configured():
+        assert request(base, MANAGEMENT + "/status", key=management_key)[1]["bps_available"]
+    eventually(configured)
+    status, data, _ = request(base, "/v8/management/credentials", key=management_key)
+    assert status == 200, data
+    files = data["files"]
+    index = next(f["auth_index"] for f in files if f["name"] == "active.json")
+
+    def auth(path, **body):
+        return request(base, MANAGEMENT + "/bps/" + path, key=management_key,
+                       method="POST", body={"auth_index": index, **body})
+
+    status, login, _ = auth("start")
+    assert status == 200 and login["user_code"] == "TEST-CODE", (status, login)
+    assert auth("poll", login=login["login"])[1]["status"] == "pending"
+    time.sleep(login["interval"])
+    mismatch.set()
+    assert auth("poll", login=login["login"])[0] == 403
+    mismatch.clear()
+    status, login, _ = auth("start")
+    assert status == 200
+    time.sleep(login["interval"])
+    status, result, _ = auth("poll", login=login["login"])
+    assert status == 200 and result["status"] == "bound" and not result["enabled"], (status, result)
+    text = {"model": "fixture", "input": "synthetic prompt", "stream": True}
+    assert request(base, "/v1/responses", key=bps_key, method="POST", body=text)[0] == 503
+
+    def enabled():
+        status, result, _ = auth("toggle", enabled=True)
+        assert status == 200, (status, result)
+    eventually(enabled)
+    def bps_response():
+        status, body, _ = request(base, "/v1/responses", key=bps_key, method="POST", body=text)
+        assert status == 200 and b"bps-stream-fixture" in body and b"response.completed" in body, (status, body)
+    eventually(bps_response)
+    status, obj, _ = request(base, "/v1/responses", key=bps_key, method="POST",
+                             body={**text, "stream": False})
+    assert status == 200 and obj["id"] == "resp_bps_fixture", (status, obj)
+    status, _, _ = request(base, "/v1/responses", key=bps_key, method="POST",
+                           body={**text, "tools": [{"type": "function", "name": "unsupported"}]})
+    assert status == 400 and len(upstream_frames) == 2
+    status, body, _ = request(base, "/v1/responses", key=app_key, method="POST", body=text)
+    assert status == 200 and b"native-stream-fixture" in body and len(upstream_frames) == 2
+    assert auth("toggle", enabled=False)[0] == 200
+    print("CPA plugin-only Key, device-code verification, OAuth file binding and mock BPS SSE checked")
 
 
 def main():
@@ -252,6 +349,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--panel", type=lambda p: Path(p).resolve())
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--mock-bps", action="store_true")
     args = parser.parse_args()
     if args.browser and not args.panel:
         parser.error("--browser requires --panel")
@@ -263,6 +361,10 @@ def main():
             subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser"],
                            env=env, check=True)
         verify_plugin(base, key, app_key, auths, handled, args.version)
+    if args.mock_bps:
+        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch):
+            with running_cpa(args.cpa, args.plugins) as (base, key, app_key, _, _):
+                verify_bps_oauth(base, key, app_key, origin, frames, mismatch)
     print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
 
 

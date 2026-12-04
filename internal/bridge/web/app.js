@@ -1,4 +1,4 @@
-import {authStorageKey, signedInKey, rememberedKey, managementGet} from './session.js';
+import {authStorageKey, signedInKey, rememberedKey, managementGet, managementPost} from './session.js';
 
 const byID = (id) => document.getElementById(id);
 const login = byID('login');
@@ -19,12 +19,23 @@ const errors = new Map([
   ['plugin', '诊断接口不可用。请确认 CPA 构建支持动态插件并且插件已启用。'],
   ['unexpected_response', '管理接口返回了无法识别的响应。'],
   ['host_auth_list_unavailable', 'CPA 暂时无法提供认证列表。请重试刷新。'],
+  ['codex_identity_unavailable', '当前 Codex 文件缺少可验证的账号、用户或工作区身份。'],
+  ['bps_credential_verification_failed', 'BPS 凭据验证失败。请确认授权账号、用户与工作区一致。'],
+  ['bps_oauth_not_configured', '请先配置已获许可的 BPS OAuth 端点。'],
+  ['bps_reauthorization_required', '请重新授权此 BPS 账号。'],
+  ['bps_device_authorization_denied', '服务方拒绝了这次设备授权。'],
+  ['bps_device_session_expired', '设备码已过期，请重新开始授权。'],
+  ['bps_device_authorization_failed', '无法从服务方取得设备码。'],
+  ['bps_token_request_failed', '无法从服务方取得 BPS 凭据。'],
+  ['bps_credential_save_failed', 'CPA 无法保存 BPS 凭据。'],
 ]);
 let sessionKey = '';
 let panelKey = readPanelKey();
 let page = 1;
 let filters = {search: '', status: ''};
 let pending;
+let bindingFlow;
+let bpsConfigured = false;
 
 function readPanelKey() {
   try {
@@ -58,6 +69,7 @@ function failure(error, loginRequest) {
   const code = error.message;
   if (code === 'access' || code === 'key' || loginRequest) {
     sessionKey = '';
+    clearBinding();
     list.hidden = true;
     clearRows();
     access.hidden = code !== 'access';
@@ -77,9 +89,11 @@ async function connect(key) {
   try {
     const status = await managementGet('status', key, null, signal);
     if (signal.aborted) return;
-    if (status?.bps_status !== 'post_selection_executor_unavailable' ||
+    if (typeof status?.bps_available !== 'boolean' ||
         typeof status.version !== 'string') throw new Error('unexpected_response');
     sessionKey = key;
+    bpsConfigured = status.bps_configured === true;
+    byID('bps-column').hidden = !bpsConfigured;
     page = 1;
     list.hidden = false;
     await loadPage(page);
@@ -116,6 +130,7 @@ async function loadPage(requestedPage) {
       badge.dataset.state = knownStatus.has(entry.status) ? entry.status : 'unknown';
       badge.textContent = knownStatus.get(entry.status) ?? '未知';
       row.insertCell().append(badge);
+      if (bpsConfigured) renderBPS(row.insertCell(), entry);
       newRows.append(row);
     }
     rows.replaceChildren(newRows);
@@ -131,8 +146,112 @@ async function loadPage(requestedPage) {
   }
 }
 
+const bindingLabels = {
+  unbound: '未授权', disabled: '已授权，未启用', enabled: '已启用',
+  expired: '需重新授权', unavailable: '授权状态不可用',
+};
+
+function renderBPS(cell, entry) {
+  const state = entry.bps?.state ?? 'unavailable';
+  const summary = document.createElement('span');
+  summary.textContent = bindingLabels[state] ?? bindingLabels.unavailable;
+  if (entry.bps?.expires_at) {
+    const expiry = new Date(entry.bps.expires_at);
+    if (!Number.isNaN(expiry.valueOf())) summary.title = `凭据有效期至 ${expiry.toLocaleString()}`;
+  }
+  cell.append(summary);
+  if (!entry.auth_index) return;
+  const actions = document.createElement('div');
+  actions.className = 'binding-actions';
+  const button = (label, hint, run) => {
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.textContent = label;
+    control.title = hint;
+    control.addEventListener('click', () => void run());
+    actions.append(control);
+  };
+  if (entry.status !== 'disabled') {
+    button(state === 'unbound' ? '授权' : '重新授权', '为同一账号绑定独立的 BPS 凭据。',
+      () => beginBinding(entry.auth_index));
+  }
+  if (state === 'disabled' || state === 'enabled') {
+    const enabled = state === 'disabled';
+    button(enabled ? '启用' : '停用', '只影响使用专用 Key 发起的 BPS 请求。',
+      () => changeBinding('toggle', {auth_index: entry.auth_index, enabled}));
+  }
+  if (state !== 'unbound' && state !== 'unavailable') {
+    button('解绑', '清除保存的 BPS 凭据。', () => {
+      if (window.confirm('清除该账号的独立 BPS 授权？')) {
+        return changeBinding('unbind', {auth_index: entry.auth_index});
+      }
+    });
+  }
+  cell.append(actions);
+}
+
+function clearBinding() {
+  bindingFlow?.controller.abort();
+  window.clearTimeout(bindingFlow?.timer);
+  bindingFlow = undefined;
+  byID('device-flow').hidden = true;
+  byID('device-code').textContent = '';
+  byID('verify-link').removeAttribute('href');
+}
+
+async function changeBinding(action, body) {
+  if (!sessionKey) return;
+  try {
+    await managementPost(`bps/${action}`, sessionKey, body);
+    await loadPage(page);
+  } catch (error) {
+    failure(error, false);
+  }
+}
+
+async function beginBinding(authIndex) {
+  clearBinding();
+  const flow = {controller: new AbortController()};
+  bindingFlow = flow;
+  try {
+    const result = await managementPost('bps/start', sessionKey, {auth_index: authIndex}, flow.controller.signal);
+    if (bindingFlow !== flow) return;
+    const verified = new URL(result.verification_uri);
+    if (verified.protocol !== 'https:' || verified.username || verified.password) {
+      throw new Error('unexpected_response');
+    }
+    byID('verify-link').href = verified.href;
+    byID('device-code').textContent = result.user_code;
+    byID('device-flow').hidden = false;
+    const poll = async () => {
+      try {
+        const answer = await managementPost('bps/poll', sessionKey, {
+          auth_index: authIndex, login: result.login,
+        }, flow.controller.signal);
+        if (bindingFlow !== flow) return;
+        if (answer.status === 'pending') {
+          flow.timer = window.setTimeout(poll, 1000 * result.interval);
+          return;
+        }
+        clearBinding();
+        await loadPage(page);
+      } catch (error) {
+        if (bindingFlow !== flow) return;
+        clearBinding();
+        failure(error, false);
+      }
+    };
+    flow.timer = window.setTimeout(poll, 1000 * result.interval);
+  } catch (error) {
+    if (bindingFlow !== flow) return;
+    clearBinding();
+    failure(error, false);
+  }
+}
+
 function signedOut() {
   pending?.abort();
+  clearBinding();
   sessionKey = '';
   list.hidden = true;
   list.removeAttribute('aria-busy');
@@ -199,6 +318,7 @@ byID('search-form').addEventListener('submit', (event) => {
   filters = {search: byID('search').value, status: byID('filter').value};
   void loadPage(1);
 });
+byID('cancel-binding').addEventListener('click', clearBinding);
 byID('refresh').addEventListener('click', () => void loadPage(page));
 previous.addEventListener('click', () => void loadPage(page - 1));
 next.addEventListener('click', () => void loadPage(page + 1));

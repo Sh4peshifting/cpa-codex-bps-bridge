@@ -134,3 +134,8 @@ th { color: var(--text-secondary); font-weight: 600; }
   .filters > div:first-child { grid-column: 1 / -1; }
 }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+
+.binding-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.binding-actions button, #cancel-binding { min-height: 32px; padding-inline: 8px; }
+#device-flow { margin: 0 0 12px; }
+#device-flow a { color: var(--primary-color); margin-right: 8px; }

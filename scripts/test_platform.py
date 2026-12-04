@@ -72,7 +72,7 @@ def main():
 
     if args.panel:
         run(sys.executable, "scripts/cpa_smoke.py", "--cpa", str(host), "--plugins", str(install_dir),
-            "--version", args.version, "--panel", str(args.panel.resolve()), "--browser", cwd=root)
+            "--version", args.version, "--panel", str(args.panel.resolve()), "--browser", "--mock-bps", cwd=root)
     else:
         with running_cpa(host, install_dir) as (base, key, app_key, auths, handled):
             verify_plugin(base, key, app_key, auths, handled, args.version)

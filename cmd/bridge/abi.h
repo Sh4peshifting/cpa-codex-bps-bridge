@@ -32,7 +32,7 @@ typedef struct {
 } cliproxy_plugin_api;
 
 int bridge_init(const cliproxy_host_api *, cliproxy_plugin_api *, uint32_t);
-int bridge_host_call(const char *, cliproxy_buffer *);
+int bridge_host_call(char *, uint8_t *, size_t, cliproxy_buffer *);
 void bridge_host_free(cliproxy_buffer);
 
 #endif

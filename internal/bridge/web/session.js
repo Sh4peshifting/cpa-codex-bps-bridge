@@ -27,10 +27,22 @@ export function rememberedKey(storage, location) {
   }
 }
 
-export async function managementGet(endpoint, key, query, signal) {
+export function managementGet(endpoint, key, query, signal) {
+  return managementRequest(endpoint, key, query, signal);
+}
+
+export function managementPost(endpoint, key, body, signal) {
+  return managementRequest(endpoint, key, null, signal, body);
+}
+
+async function managementRequest(endpoint, key, query, signal, body) {
   const url = managementRoot + endpoint + (query ? '?' + query : '');
+  const headers = {Authorization: `Bearer ${key}`, Accept: 'application/json'};
+  if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch(url, {
-    headers: {Authorization: `Bearer ${key}`, Accept: 'application/json'},
+    method: body ? 'POST' : 'GET',
+    body: body ? JSON.stringify(body) : undefined,
+    headers,
     credentials: 'same-origin',
     redirect: 'manual',
     cache: 'no-store',
@@ -44,15 +56,20 @@ export async function managementGet(endpoint, key, query, signal) {
       (!fromCPA && (response.status === 401 || response.status === 403))) {
     throw new Error('access');
   }
-  if (response.status === 401 || response.status === 403) throw new Error('key');
-  if (response.status === 404 || response.headers.get('x-cpa-support-plugin') === '0') {
+  if (response.status === 401 || response.status === 403 && !type.includes('application/json')) throw new Error('key');
+  if (response.status === 404 && !type.includes('application/json') || response.headers.get('x-cpa-support-plugin') === '0') {
     throw new Error('plugin');
   }
   if (!fromCPA || !type.includes('application/json')) throw new Error('unexpected_response');
-  const body = await response.json();
-  if (response.status === 503 && body?.error === 'host_auth_list_unavailable') {
-    throw new Error('host_auth_list_unavailable');
+  const result = await response.json();
+  if (!response.ok) {
+    const code = result?.error;
+    if (typeof code === 'string' && /^(bps_[a-z_]+|codex_identity_[a-z_]+|host_auth_list_unavailable|too_many_pending_authorizations)$/.test(code)) {
+      throw new Error(code);
+    }
+    if (response.status === 403) throw new Error('key');
+    if (response.status === 404) throw new Error('plugin');
+    throw new Error('management');
   }
-  if (!response.ok) throw new Error('management');
-  return body;
+  return result;
 }
