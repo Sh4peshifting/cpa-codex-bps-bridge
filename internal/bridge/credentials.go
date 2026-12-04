@@ -12,6 +12,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+var errBindingMissing = errors.New("BPS credential is not bound")
+
 type accountIdentity struct {
 	Account   string `json:"account_id"`
 	User      string `json:"user_id"`
@@ -174,7 +176,7 @@ func (p *Plugin) credentialFor(index string) (credential, error) {
 		}
 		return p.credentialByIndex(entry.AuthIndex, index)
 	}
-	return credential{}, errors.New("BPS credential is not bound")
+	return credential{}, errBindingMissing
 }
 
 func (p *Plugin) credentialByIndex(index, bound string) (credential, error) {
@@ -184,6 +186,9 @@ func (p *Plugin) credentialByIndex(index, bound string) (credential, error) {
 		return credential{}, err
 	}
 	cred, valid := parseCredential(doc.JSON)
+	if cred.Type == provider && cred.BoundIndex == bound && cred.Disabled && cred.Token == "" {
+		return credential{}, errBindingMissing
+	}
 	if !valid || cred.BoundIndex != bound {
 		return credential{}, errors.New("invalid BPS binding")
 	}

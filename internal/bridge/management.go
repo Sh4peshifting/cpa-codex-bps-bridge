@@ -29,11 +29,12 @@ type accountBPS struct {
 }
 
 type accountPage struct {
-	Accounts []account `json:"accounts"`
-	Page     int       `json:"page"`
-	PageSize int       `json:"page_size"`
-	Total    int       `json:"total"`
-	Pages    int       `json:"pages"`
+	Accounts   []account `json:"accounts"`
+	Page       int       `json:"page"`
+	PageSize   int       `json:"page_size"`
+	Total      int       `json:"total"`
+	Pages      int       `json:"pages"`
+	Configured bool      `json:"bps_configured"`
 }
 
 type pageQuery struct {
@@ -76,7 +77,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 			return managementError(http.StatusServiceUnavailable, "host_auth_list_unavailable")
 		}
 		page := paginate(entries, query)
-		if cfg.configured() {
+		page.Configured = cfg.configured()
+		if page.Configured {
 			p.clearOrphanedBindings(entries)
 			p.populateBPS(cfg, entries, &page)
 		} else {
@@ -201,7 +203,9 @@ func (p *Plugin) populateBPS(cfg *settings, entries []pluginapi.HostAuthFileEntr
 		}
 		cred, err := p.credentialByIndex(index, account.AuthIndex)
 		if err != nil {
-			info.State = "unavailable"
+			if !errors.Is(err, errBindingMissing) {
+				info.State = "unavailable"
+			}
 			continue
 		}
 		info.Expires = &cred.Expires

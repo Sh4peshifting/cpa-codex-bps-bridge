@@ -38,10 +38,29 @@ type deviceReply struct {
 }
 
 type tokenReply struct {
-	Token     string `json:"access_token"`
-	Type      string `json:"token_type"`
-	ExpiresIn int    `json:"expires_in"`
-	Error     string `json:"error"`
+	Token     string    `json:"access_token"`
+	Type      string    `json:"token_type"`
+	ExpiresIn int       `json:"expires_in"`
+	Error     oauthCode `json:"error"`
+}
+
+// Some device-code servers wrap a machine-readable code in an error object.
+type oauthCode string
+
+func (code *oauthCode) UnmarshalJSON(raw []byte) error {
+	var value string
+	if json.Unmarshal(raw, &value) == nil {
+		*code = oauthCode(value)
+		return nil
+	}
+	var detail struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		return err
+	}
+	*code = oauthCode(detail.Code)
+	return nil
 }
 
 type introspectionReply struct {
@@ -350,10 +369,10 @@ func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client
 		})
 	}
 	grant, status, err := jsonRequest[struct {
-		Code      string `json:"authorization_code"`
-		Verifier  string `json:"code_verifier"`
-		Challenge string `json:"code_challenge"`
-		Error     string `json:"error"`
+		Code      string    `json:"authorization_code"`
+		Verifier  string    `json:"code_verifier"`
+		Challenge string    `json:"code_challenge"`
+		Error     oauthCode `json:"error"`
 	}](ctx, client, cfg.devicePoll, map[string]string{
 		"client_id": cfg.clientID, "device_auth_id": state.deviceCode, "user_code": state.userCode,
 	})

@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 import secrets
 import shutil
 import socket
@@ -283,7 +284,7 @@ def verify_plugin(base, key, app_key, auths, handled, version):
 
 
 
-def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch, tls_cert, auths):
+def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch, tls_cert, canceled, auths):
     bps_key = secrets.token_urlsafe(32)
     config = {
         "bps-enabled": True,
@@ -349,6 +350,22 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
     assert status == 400 and len(upstream_frames) == 2
     status, body, _ = request(base, "/v1/responses", key=app_key, method="POST", body=text)
     assert status == 200 and b"native-stream-fixture" in body and len(upstream_frames) == 2
+    # Drop the client TCP connection after one emitted delta. The loopback
+    # upstream observes its transport closing through the CPA host callback.
+    addr = urlsplit(base)
+    payload = json.dumps({**text, "input": "cancellation fixture"}).encode()
+    with socket.create_connection((addr.hostname, addr.port), timeout=5) as client:
+        headers = (f"POST /v1/responses HTTP/1.1\r\nHost: {addr.netloc}\r\n"
+                   f"Authorization: Bearer {bps_key}\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {len(payload)}\r\n\r\n").encode()
+        client.sendall(headers + payload)
+        data = b""
+        while b"cancel-ready" not in data:
+            part = client.recv(4096)
+            assert part and len(data) < 16384, data
+            data += part
+        client.shutdown(socket.SHUT_RDWR)
+    assert canceled.wait(7), "CPA client cancellation did not close the BPS connection"
     assert auth("toggle", enabled=False)[0] == 200
     (auths / "active.json").unlink()
 
@@ -382,9 +399,9 @@ def main():
                            env=env, check=True)
         verify_plugin(base, key, app_key, auths, handled, args.version)
     if args.mock_bps:
-        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch, tls_cert):
+        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch, tls_cert, canceled):
             with running_cpa(args.cpa, args.plugins) as (base, key, app_key, auths, _):
-                verify_bps_oauth(base, key, app_key, origin, frames, mismatch, tls_cert, auths)
+                verify_bps_oauth(base, key, app_key, origin, frames, mismatch, tls_cert, canceled, auths)
     print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
 
 

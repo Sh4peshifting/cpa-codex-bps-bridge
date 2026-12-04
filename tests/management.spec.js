@@ -133,3 +133,46 @@ test('Access redirect and HTML responses require session recovery without follow
   await login(page);
   await expect(page.getByRole('button', {name: '重新登录 Cloudflare Access'})).toBeVisible();
 });
+
+test('shows a newly configured BPS account and completes a device binding', async ({page}) => {
+  let configured = false;
+  let bpsState = 'unbound';
+  const respond = (route, json) => route.fulfill({
+    status: 200, headers: {'x-cpa-version': '8.1.15'}, json,
+  });
+  await page.route(`**${management}/accounts?*`, (route) => respond(route, {
+    page: 1, pages: 1, total: 1, bps_configured: configured,
+    accounts: [{
+      name: 'active.json', status: 'active', auth_index: 'fixture-index', bps: {state: bpsState},
+    }],
+  }));
+  await page.route(`**${management}/bps/start`, (route) => {
+    expect(route.request().postDataJSON()).toEqual({auth_index: 'fixture-index'});
+    return respond(route, {
+      login: 'fixture-session', user_code: 'MOCK-CODE',
+      verification_uri: 'https://auth.example.invalid/device', interval: 1,
+    });
+  });
+  await page.route(`**${management}/bps/poll`, (route) => {
+    expect(route.request().postDataJSON()).toEqual({auth_index: 'fixture-index', login: 'fixture-session'});
+    bpsState = 'disabled';
+    return respond(route, {status: 'bound', enabled: false});
+  });
+  await page.route(`**${management}/bps/toggle`, (route) => {
+    expect(route.request().postDataJSON()).toEqual({auth_index: 'fixture-index', enabled: true});
+    bpsState = 'enabled';
+    return respond(route, {enabled: true});
+  });
+  await login(page);
+  await expect(page.getByText('active.json', {exact: true})).toBeVisible();
+  await expect(page.getByRole('button', {name: '授权', exact: true})).toBeHidden();
+  configured = true;
+  await page.getByRole('button', {name: '刷新'}).click();
+  await page.getByRole('button', {name: '授权', exact: true}).click();
+  await expect(page.getByText('MOCK-CODE', {exact: true})).toBeVisible();
+  await expect(page.getByRole('link', {name: '打开授权页面'}))
+    .toHaveAttribute('href', 'https://auth.example.invalid/device');
+  await expect(page.getByText('已授权，未启用', {exact: true})).toBeVisible();
+  await page.getByRole('button', {name: '启用', exact: true}).click();
+  await expect(page.getByText('已启用', {exact: true})).toBeVisible();
+});

@@ -68,6 +68,7 @@ def mock_bps(directory):
     token, device_code = secrets.token_urlsafe(32), secrets.token_urlsafe(16)
     requests = []
     mismatch = threading.Event()
+    canceled = threading.Event()
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     grant = secrets.token_urlsafe(24)
@@ -132,6 +133,17 @@ def mock_bps(directory):
             frame = read_frame(self.rfile)
             assert frame["model"] == "fixture" and frame["type"] == "response.create"
             requests.append(frame)
+            if frame["input"][0]["content"][0]["text"] == "cancellation fixture":
+                send_frame(self.wfile, {"type": "response.output_text.delta", "delta": "cancel-ready"})
+                self.connection.settimeout(10)
+                try:
+                    data = self.rfile.read(1)
+                    if not data:
+                        canceled.set()
+                except (ConnectionError, ssl.SSLEOFError):
+                    canceled.set()
+                self.close_connection = True
+                return
             response = {"id": "resp_bps_fixture", "object": "response", "model": "fixture",
                         "status": "completed", "output": [{"type": "message", "role": "assistant",
                         "content": [{"type": "output_text", "text": "bps-stream-fixture"}]}]}
@@ -148,7 +160,7 @@ def mock_bps(directory):
         thread.start()
         origin = f"127.0.0.1:{server.server_port}"
         try:
-            yield origin, requests, mismatch, tls_cert
+            yield origin, requests, mismatch, tls_cert, canceled
         finally:
             server.shutdown()
             thread.join()

@@ -35,7 +35,6 @@ let page = 1;
 let filters = {search: '', status: ''};
 let pending;
 let bindingFlow;
-let bpsConfigured = false;
 
 function readPanelKey() {
   try {
@@ -92,8 +91,6 @@ async function connect(key) {
     if (typeof status?.bps_available !== 'boolean' ||
         typeof status.version !== 'string') throw new Error('unexpected_response');
     sessionKey = key;
-    bpsConfigured = status.bps_configured === true;
-    byID('bps-column').hidden = !bpsConfigured;
     page = 1;
     list.hidden = false;
     await loadPage(page);
@@ -120,6 +117,8 @@ async function loadPage(requestedPage) {
         !Number.isInteger(data.pages) || !Number.isInteger(data.total)) {
       throw new Error('unexpected_response');
     }
+    const bpsConfigured = data.bps_configured === true;
+    byID('bps-column').hidden = !bpsConfigured;
     page = data.page;
     const newRows = document.createDocumentFragment();
     for (const entry of data.accounts) {
