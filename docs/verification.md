@@ -7,11 +7,11 @@
 | Linux amd64、arm64 | 官方宿主加载、热配置、启停、原生 Codex 流和同名 BPS 路由。发布构建核验 GLIBC 版本上限 2.17。 |
 | Windows amd64、arm64 | 原生 runner 上验证安装包与官方宿主加载、配置热生效和普通/专用 Key 隔离。 |
 | macOS amd64 | 修复跨 Go 运行时的线程进入方式。官方宿主加载、回调与热配置已通过。 [初次修复验证](https://github.com/bul1horn/cpa-codex-bps-bridge/actions/runs/47342450577/job/145073500244) |
-| macOS arm64 | 使用独立的原生验证 workflow。发布资格以真实宿主验证为准。 |
+| macOS arm64 | 在 Intel runner 检查 ARM64 Mach-O 构建，以独立 workflow 等候原生 runner，发布资格以真实宿主验证为准。 |
 | CPA no-plugin 及其他版本 | 需要支持 C ABI 1 和 RPC schema 11 的宿主。正式支持的版本和平台以本阶段 CI 范围为准。 |
 | 真实 BPS 与 Cloudflare Access | 使用本地 TLS、模拟 OAuth 与 BPS WebSocket。浏览器模拟 Access 登录页、HttpOnly 会话和跨源跳转。真实上游验证待服务方授权。 |
 
-当前桥接支持 HTTP Responses 文本 SSE、非流式文本、instructions、完整文本历史及指定 reasoning effort。客户端 WebSocket、图片、结构化输出、工具调用、`previous_response_id` 和 `item_reference` 会明确拒绝。测试覆盖 PKCE、身份不一致、普通/专用 Key 同名模型选路、BPS 缺凭据停止、模型列表、绑定停用和原账号删除清理。转发经过 TLS，本地测试使用独立的临时 CA。
+当前桥接支持 HTTP Responses 文本 SSE、非流式文本、instructions、完整文本历史及指定 reasoning effort。客户端 WebSocket、图片、结构化输出、工具调用、`previous_response_id` 和 `item_reference` 会明确拒绝。测试覆盖 PKCE、身份不一致、普通/专用 Key 同名模型选路、BPS 缺凭据停止、模型列表、客户端断开后的取消、绑定停用和原账号删除清理。转发经过 TLS，本地测试使用独立的临时 CA。
 
 ## 本地运行
 

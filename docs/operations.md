@@ -11,6 +11,15 @@
 
 专用 Bearer Key 应随机生成并完整保管，配置文件只保存其 SHA-256 十六进制摘要。请从普通 `access.api-keys` 中排除这个 Key。客户端使用原来的 CPA 地址、路径和 `model`，只替换客户端授权 Key。插件用这个 Key 选择 BPS Provider，并拒绝在 BPS 路径不可用时执行原生 Codex。专用 Key 可查看 `GET /v1/models`，列表中的 BPS 模型使用原名。
 
+在账号完成绑定并启用后，可用你获准的模型做一次文本验证。
+
+```sh
+curl --no-buffer "$CPA_BASE/v1/responses" \
+  -H "Authorization: Bearer $CPA_BPS_KEY" \
+  -H "Content-Type: application/json" \
+  --data '{"model":"<原模型名>","input":"只回复 OK","stream":true}'
+```
+
 为每个实际可用的原模型名建立 `bps-models` 白名单。插件将 `cpa-bps/` 作为内部模型 ID 前缀，留给 BPS Provider 使用。修改普通 Key 或这些专用配置之前先验证租户、允许模型和账号边界。
 
 ## OAuth 与传输

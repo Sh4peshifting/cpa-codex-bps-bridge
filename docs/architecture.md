@@ -17,4 +17,4 @@ BPS 开关和账号开关默认关闭。已选择 BPS 的请求在开关关闭�
 
 ## macOS 加载
 
-基线故障堆栈显示，两个 Go 运行时在同一线程经过 C ABI 直接交叉进入时，插件的栈扩展遇到了来自宿主映像的返回地址。macOS 的 Go 运行时使用固定的线程本地槽读取当前 goroutine。动态库由纯 C 接进入口转发 Go RPC，并在未携带另一个 Go 运行时状态的 C 线程上执行回调。宿主仍提供原有 ABI，按原分配方释放缓冲区。兼容性以对应平台的真实宿主结果为准。 [原始失败日志](https://github.com/bul1horn/cpa-codex-bps-bridge/actions/runs/47189795941/job/144551798868) · [Go 运行时 TLS](https://github.com/golang/go/blob/go1.26.10/src/runtime/tls_arm64.s)
+基线故障堆栈显示，两个 Go 运行时在同一线程经过 C ABI 直接交叉进入时，插件的栈扩展遇到了来自宿主映像的返回地址。macOS 的 Go 运行时使用固定的线程本地槽读取当前 goroutine。动态库由纯 C 接进入口转发 Go RPC，并在未携带另一个 Go 运行时状态的 C 线程上执行回调。宿主仍提供原有 ABI，按原分配方释放缓冲区。兼容性以对应平台的真实宿主结果为准。 [原始失败日志](https://github.com/bul1horn/cpa-codex-bps-bridge/actions/runs/47189795941/job/144551798868) · [Go AMD64 回调](https://github.com/golang/go/blob/go1.26.10/src/runtime/asm_amd64.s#L1063) · [Go ARM64 TLS](https://github.com/golang/go/blob/go1.26.10/src/runtime/tls_arm64.s#L22)
