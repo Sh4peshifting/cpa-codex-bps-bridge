@@ -77,6 +77,7 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		}
 		page := paginate(entries, query)
 		if cfg.configured() {
+			p.clearOrphanedBindings(entries)
 			p.populateBPS(cfg, entries, &page)
 		} else {
 			for i := range page.Accounts {

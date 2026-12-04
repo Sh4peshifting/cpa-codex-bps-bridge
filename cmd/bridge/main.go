@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	maxRequestBytes = 4 << 20
+	maxRequestBytes = 8 << 20
 	maxHostBytes    = 64 << 20
 )
 

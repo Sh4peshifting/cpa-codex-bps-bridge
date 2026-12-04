@@ -5,7 +5,6 @@ import contextlib
 import hashlib
 import http.server
 import json
-import os
 from pathlib import Path
 import secrets
 import ssl
@@ -54,14 +53,24 @@ def mock_bps(directory):
     directory = Path(directory)
     tls_cert = directory / "bps-test.crt"
     tls_key = directory / "bps-test.key"
+    tls_config = directory / "openssl.cnf"
+    tls_config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=local\nprompt=no\n"
+        "[dn]\nCN=127.0.0.1\n[local]\nsubjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:true\n",
+        encoding="utf-8",
+    )
     subprocess.run([
         "openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-config", str(tls_config),
         "-keyout", str(tls_key), "-out", str(tls_cert),
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     token, device_code = secrets.token_urlsafe(32), secrets.token_urlsafe(16)
     requests = []
     mismatch = threading.Event()
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    grant = secrets.token_urlsafe(24)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -70,14 +79,24 @@ def mock_bps(directory):
             pass
 
         def do_POST(self):
-            form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if self.path in ("/device", "/poll"):
+                fields = json.loads(body)
+                assert fields["client_id"] == CLIENT_ID
+                if self.path == "/device":
+                    assert fields == {"client_id": CLIENT_ID}
+                    obj = {"device_auth_id": device_code, "user_code": "TEST-CODE", "interval": "1"}
+                else:
+                    assert fields == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
+                    obj = {"authorization_code": grant, "code_verifier": verifier, "code_challenge": challenge}
+                self.send_json(obj)
+                return
+            form = parse_qs(body)
             assert form.get("client_id") == [CLIENT_ID]
-            if self.path == "/device":
-                obj = {"device_code": device_code, "user_code": "TEST-CODE",
-                       "verification_uri": f"https://127.0.0.1:{self.server.server_port}/verify",
-                       "expires_in": 60, "interval": 1}
-            elif self.path == "/token":
-                assert form.get("device_code") == [device_code]
+            if self.path == "/token?unified=true":
+                assert form == {"grant_type": ["authorization_code"], "code": [grant],
+                                "client_id": [CLIENT_ID], "code_verifier": [verifier],
+                                "redirect_uri": [f"https://127.0.0.1:{self.server.server_port}/callback"]}
                 obj = {"access_token": token, "token_type": "Bearer", "expires_in": 60}
             elif self.path == "/introspect":
                 assert form == {"client_id": [CLIENT_ID], "token": [token]}
@@ -87,6 +106,9 @@ def mock_bps(directory):
             else:
                 self.send_error(404)
                 return
+            self.send_json(obj)
+
+        def send_json(self, obj):
             data = json.dumps(obj).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -124,15 +146,9 @@ def mock_bps(directory):
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        previous = os.environ.get("SSL_CERT_FILE")
-        os.environ["SSL_CERT_FILE"] = str(tls_cert)
         origin = f"127.0.0.1:{server.server_port}"
         try:
-            yield origin, requests, mismatch
+            yield origin, requests, mismatch, tls_cert
         finally:
-            if previous is None:
-                del os.environ["SSL_CERT_FILE"]
-            else:
-                os.environ["SSL_CERT_FILE"] = previous
             server.shutdown()
             thread.join()

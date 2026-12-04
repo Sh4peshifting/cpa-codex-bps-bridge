@@ -12,6 +12,12 @@ plugins:
       # bps-key-sha256: "<64 hexadecimal characters>"
       # bps-models: ["<original Codex model ID approved for BPS>"]
       # bps-websocket-url: "wss://bps.example.invalid/responses"
+      # Optional BPS JSON device-code and PKCE exchange.
+      # bps-device-poll-url: "https://auth.example.invalid/device/poll"
+      # bps-device-verification-url: "https://auth.example.invalid/verify"
+      # bps-oauth-redirect-url: "https://auth.example.invalid/oauth/callback"
+      # bps-proxy-url: "direct" # fallback when the linked Codex file has no proxy_url
+      # bps-ca-file: "/path/to/approved-private-ca.pem"
       # bps-device-url: "https://auth.example.invalid/device"
       # bps-token-url: "https://auth.example.invalid/token"
       # bps-introspection-url: "https://auth.example.invalid/introspect"

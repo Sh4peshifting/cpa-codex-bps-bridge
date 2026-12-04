@@ -116,6 +116,41 @@ func validProxy(raw string) bool {
 		proxy.Fragment == "" && (proxy.Scheme == "http" || proxy.Scheme == "https" || proxy.Scheme == "socks5" || proxy.Scheme == "socks5h")
 }
 
+func clearBinding(cred credential) credential {
+	return credential{Type: provider, BoundIndex: cred.BoundIndex, Disabled: true}
+}
+
+// The host has no auth-delete callback. Reconcile independent BPS files
+// against the complete host listing, before returning a management page.
+func (p *Plugin) clearOrphanedBindings(entries []pluginapi.HostAuthFileEntry) {
+	if !p.bindingMu.TryLock() {
+		return
+	}
+	defer p.bindingMu.Unlock()
+	codex := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.Provider == "codex" && entry.Source == "file" && !entry.RuntimeOnly && entry.AuthIndex != "" {
+			codex[credentialFilename(entry.AuthIndex)] = struct{}{}
+		}
+	}
+	for _, entry := range entries {
+		if entry.Provider != provider || entry.Source != "file" || entry.RuntimeOnly || entry.AuthIndex == "" {
+			continue
+		}
+		if _, present := codex[entry.Name]; present {
+			continue
+		}
+		doc, err := hostResult[pluginapi.HostAuthGetResponse](p, pluginabi.MethodHostAuthGet,
+			pluginapi.HostAuthGetRequest{AuthIndex: entry.AuthIndex})
+		if err != nil {
+			continue
+		}
+		if cred, valid := parseCredential(doc.JSON); valid && credentialFilename(cred.BoundIndex) == entry.Name {
+			_ = p.writeCredential(clearBinding(cred))
+		}
+	}
+}
+
 func (p *Plugin) writeCredential(cred credential) error {
 	payload, err := json.Marshal(cred)
 	if err != nil {

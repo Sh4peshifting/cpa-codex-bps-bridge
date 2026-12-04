@@ -21,6 +21,11 @@ type settings struct {
 	websocket      string
 	deviceEndpoint string
 	tokenEndpoint  string
+	devicePoll     string
+	verifyURL      string
+	redirectURL    string
+	fallbackProxy  string
+	caFile         string
 	introspect     string
 	clientID       string
 	audience       string
@@ -32,7 +37,8 @@ func (cfg *settings) hasModel(name string) bool { return slices.Contains(cfg.mod
 func (cfg *settings) configured() bool {
 	return cfg.keyHash != "" && len(cfg.models) != 0 && cfg.websocket != "" &&
 		cfg.deviceEndpoint != "" && cfg.tokenEndpoint != "" && cfg.introspect != "" &&
-		cfg.clientID != "" && cfg.audience != ""
+		cfg.clientID != "" && cfg.audience != "" &&
+		(cfg.devicePoll == "" || (cfg.verifyURL != "" && cfg.redirectURL != ""))
 }
 
 func parseSettings(raw []byte) (settings, error) {
@@ -80,6 +86,11 @@ func parseSettings(raw []byte) (settings, error) {
 		{"bps-device-url", &cfg.deviceEndpoint, "https"},
 		{"bps-token-url", &cfg.tokenEndpoint, "https"},
 		{"bps-introspection-url", &cfg.introspect, "https"},
+		{"bps-device-poll-url", &cfg.devicePoll, "https"},
+		{"bps-device-verification-url", &cfg.verifyURL, ""},
+		{"bps-oauth-redirect-url", &cfg.redirectURL, "https"},
+		{"bps-proxy-url", &cfg.fallbackProxy, ""},
+		{"bps-ca-file", &cfg.caFile, ""},
 		{"bps-client-id", &cfg.clientID, ""},
 		{"bps-audience", &cfg.audience, ""},
 	} {
@@ -91,9 +102,19 @@ func parseSettings(raw []byte) (settings, error) {
 			return cfg, errors.New(field.name + " must be a string")
 		}
 		*field.dst = strings.TrimSpace(*field.dst)
-		if *field.dst != "" && field.scheme != "" && !validEndpoint(*field.dst, field.scheme) {
-			return cfg, errors.New(field.name + " must use " + field.scheme + " with a host and without credentials, query or fragment")
+		if *field.dst != "" && field.scheme != "" && !validEndpoint(*field.dst, field.scheme, field.name == "bps-token-url") {
+			return cfg, errors.New(field.name + " must use an absolute " + field.scheme + " URL without embedded credentials or fragments")
 		}
+	}
+	if cfg.verifyURL != "" && !safeVerificationURL(cfg.verifyURL) {
+		return cfg, errors.New("bps-device-verification-url must be an HTTPS URL")
+	}
+	if (cfg.devicePoll != "" && (cfg.verifyURL == "" || cfg.redirectURL == "")) ||
+		(cfg.devicePoll == "" && cfg.redirectURL != "") {
+		return cfg, errors.New("the BPS device exchange requires the poll, verification and redirect URLs")
+	}
+	if !validProxy(cfg.fallbackProxy) {
+		return cfg, errors.New("bps-proxy-url must be direct or a supported proxy URL")
 	}
 	if cfg.keyHash != "" {
 		digest, err := hex.DecodeString(cfg.keyHash)
@@ -108,8 +129,8 @@ func parseSettings(raw []byte) (settings, error) {
 	return cfg, nil
 }
 
-func validEndpoint(raw, scheme string) bool {
+func validEndpoint(raw, scheme string, allowQuery bool) bool {
 	endpoint, err := url.Parse(raw)
 	return err == nil && endpoint.Scheme == scheme && endpoint.Hostname() != "" && endpoint.User == nil &&
-		endpoint.RawQuery == "" && !endpoint.ForceQuery && endpoint.Fragment == "" && endpoint.Opaque == ""
+		(allowQuery || (endpoint.RawQuery == "" && !endpoint.ForceQuery)) && endpoint.Fragment == "" && endpoint.Opaque == ""
 }

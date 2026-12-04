@@ -161,7 +161,8 @@ plugins:
         env["NO_PROXY"] = "127.0.0.1,localhost"
         if panel:
             env["MANAGEMENT_STATIC_PATH"] = str(root / "static")
-        with (root / "cpa.log").open("w+", encoding="utf-8") as log:
+        log_path = root / "cpa.log"
+        with log_path.open("w+", encoding="utf-8") as log:
             process = subprocess.Popen(
                 [str(binary), "-config", str(config)], cwd=root, env=env,
                 stdout=log, stderr=subprocess.STDOUT,
@@ -171,6 +172,7 @@ plugins:
                     assert process.poll() is None, "CPA exited during startup"
                     status, _, headers = request(base, "/v8/management/server/server-id", key=key)
                     assert status == 200 and headers.get("X-CPA-VERSION") == CPA_RELEASE
+                    assert "file watcher started" in log_path.read_text(encoding="utf-8", errors="replace")
                 eventually(ready)
                 yield base, key, app_key, auths, handled
             except Exception:
@@ -274,21 +276,26 @@ def verify_plugin(base, key, app_key, auths, handled, version):
         assert request(base, RESOURCE)[0] == 404
     eventually(disabled)
     native_stream()
-    assert request(base, "/v1/responses", key=bps_key, method="POST", body=same_name)[0] == 401
+    # A bodyless request avoids a Windows TCP reset when CPA rejects before reading a POST body.
+    assert request(base, "/v1/models", key=bps_key)[0] == 401
     assert handled == ["gpt-5.2", "gpt-5.2", "gpt-5.2"], handled
     assert {file.name: file.read_bytes() for file in auths.glob("*.json")} == original
 
 
 
-def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch):
+def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch, tls_cert, auths):
     bps_key = secrets.token_urlsafe(32)
     config = {
         "bps-enabled": True,
         "bps-key-sha256": hashlib.sha256(bps_key.encode()).hexdigest(),
         "bps-models": ["fixture"],
         "bps-websocket-url": f"wss://{origin}/responses",
+        "bps-ca-file": str(tls_cert),
         "bps-device-url": f"https://{origin}/device",
-        "bps-token-url": f"https://{origin}/token",
+        "bps-device-poll-url": f"https://{origin}/poll",
+        "bps-device-verification-url": f"https://{origin}/verify",
+        "bps-oauth-redirect-url": f"https://{origin}/callback",
+        "bps-token-url": f"https://{origin}/token?unified=true",
         "bps-introspection-url": f"https://{origin}/introspect",
         "bps-client-id": CLIENT_ID,
         "bps-audience": AUDIENCE,
@@ -330,6 +337,10 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
         status, body, _ = request(base, "/v1/responses", key=bps_key, method="POST", body=text)
         assert status == 200 and b"bps-stream-fixture" in body and b"response.completed" in body, (status, body)
     eventually(bps_response)
+    status, catalog, _ = request(base, "/v1/models", key=bps_key)
+    assert status == 200 and [m["id"] for m in catalog["data"]] == ["fixture"], (status, catalog)
+    status, catalog, _ = request(base, "/v1/models", key=app_key)
+    assert status == 200 and all(not m["id"].startswith("cpa-bps/") for m in catalog["data"])
     status, obj, _ = request(base, "/v1/responses", key=bps_key, method="POST",
                              body={**text, "stream": False})
     assert status == 200 and obj["id"] == "resp_bps_fixture", (status, obj)
@@ -339,7 +350,16 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
     status, body, _ = request(base, "/v1/responses", key=app_key, method="POST", body=text)
     assert status == 200 and b"native-stream-fixture" in body and len(upstream_frames) == 2
     assert auth("toggle", enabled=False)[0] == 200
-    print("CPA plugin-only Key, device-code verification, OAuth file binding and mock BPS SSE checked")
+    (auths / "active.json").unlink()
+
+    def credential_cleared():
+        status, page, _ = request(base, MANAGEMENT + "/accounts", key=management_key)
+        assert status == 200 and page["total"] == 2
+        [credential_path] = auths.glob("cpa-bps-*.json")
+        entry = json.loads(credential_path.read_text(encoding="utf-8"))
+        assert entry["disabled"] and not entry.get("access_token")
+    eventually(credential_cleared)
+    print("CPA dedicated Key, PKCE, identity binding, mock BPS SSE and credential cleanup verified")
 
 
 def main():
@@ -362,9 +382,9 @@ def main():
                            env=env, check=True)
         verify_plugin(base, key, app_key, auths, handled, args.version)
     if args.mock_bps:
-        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch):
-            with running_cpa(args.cpa, args.plugins) as (base, key, app_key, _, _):
-                verify_bps_oauth(base, key, app_key, origin, frames, mismatch)
+        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch, tls_cert):
+            with running_cpa(args.cpa, args.plugins) as (base, key, app_key, auths, _):
+                verify_bps_oauth(base, key, app_key, origin, frames, mismatch, tls_cert, auths)
     print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
 
 

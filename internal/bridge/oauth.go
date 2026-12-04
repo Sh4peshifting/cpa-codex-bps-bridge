@@ -1,14 +1,17 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +22,8 @@ type loginState struct {
 	cfg        *settings
 	index      string
 	deviceCode string
+	userCode   string
+	identity   accountIdentity
 	expires    time.Time
 	nextPoll   time.Time
 	interval   time.Duration
@@ -78,19 +83,29 @@ func identityFromCodexFile(raw, fileAccount string) accountIdentity {
 }
 
 func formRequest[T any](ctx context.Context, client *http.Client, endpoint string, data url.Values) (T, int, error) {
+	return oauthRequest[T](ctx, client, endpoint, "application/x-www-form-urlencoded", strings.NewReader(data.Encode()))
+}
+
+func jsonRequest[T any](ctx context.Context, client *http.Client, endpoint string, data map[string]string) (T, int, error) {
+	body, _ := json.Marshal(data)
+	return oauthRequest[T](ctx, client, endpoint, "application/json", bytes.NewReader(body))
+}
+
+func oauthRequest[T any](ctx context.Context, client *http.Client, endpoint, mediaType string, body io.Reader) (T, int, error) {
 	var result T
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(data.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return result, 0, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", mediaType)
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		return result, 0, err
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&result); err != nil {
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, 256<<10))
+	if err := decoder.Decode(&result); err != nil {
 		return result, resp.StatusCode, err
 	}
 	return result, resp.StatusCode, nil
@@ -156,16 +171,16 @@ func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 	case management + "/bps/poll":
 		return p.pollDeviceLogin(cfg, input.AuthIndex, input.Login)
 	case management + "/bps/unbind":
+		for handle, state := range p.logins {
+			if state.index == input.AuthIndex {
+				delete(p.logins, handle)
+			}
+		}
 		cred, err := p.credentialFor(input.AuthIndex)
 		if err != nil {
 			return managementError(404, "bps_binding_missing")
 		}
-		cred.Token = ""
-		cred.Identity = accountIdentity{}
-		cred.Disabled = true
-		cred.Expires = time.Time{}
-		cred.ProxyURL = ""
-		if p.writeCredential(cred) != nil {
+		if p.writeCredential(clearBinding(cred)) != nil {
 			return managementError(503, "bps_credential_save_failed")
 		}
 		return managementJSON(200, map[string]string{"status": "unbound"})
@@ -198,7 +213,7 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 	if !cfg.configured() {
 		return managementError(409, "bps_oauth_not_configured")
 	}
-	_, proxy, err := p.codexIdentity(index)
+	identity, proxy, err := p.codexIdentity(index)
 	if err != nil {
 		return managementError(409, "codex_identity_unavailable")
 	}
@@ -211,30 +226,66 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 	if len(p.logins) >= 128 {
 		return managementError(429, "too_many_pending_authorizations")
 	}
-	client, err := upstreamClient(proxy)
+	client, err := upstreamClient(cfg.proxyForAccount(proxy), cfg.caFile)
 	if err != nil {
-		return managementError(409, "invalid_account_proxy")
+		return managementError(409, "bps_transport_configuration_invalid")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	defer client.CloseIdleConnections()
-	resp, status, err := formRequest[deviceReply](ctx, client, cfg.deviceEndpoint,
-		url.Values{"client_id": {cfg.clientID}})
+	resp, status, err := cfg.requestDeviceCode(ctx, client)
 	if err != nil || status != 200 || resp.DeviceCode == "" || resp.UserCode == "" ||
-		!safeVerificationURL(resp.VerificationURI) || resp.ExpiresIn < 1 || resp.ExpiresIn > 1800 {
+		!cfg.approvedVerificationURL(resp.VerificationURI) || resp.ExpiresIn < 1 || resp.ExpiresIn > 1800 ||
+		resp.Interval < 0 || resp.Interval > 300 || len(resp.UserCode) > 128 || len(resp.DeviceCode) > 4096 {
 		return managementError(502, "bps_device_authorization_failed")
 	}
 	handle := rand.Text()
 	interval := time.Duration(max(resp.Interval, 5)) * time.Second
-	p.logins[handle] = &loginState{cfg: cfg, index: index, deviceCode: resp.DeviceCode,
-		expires: now.Add(time.Duration(resp.ExpiresIn) * time.Second), interval: interval, nextPoll: now.Add(interval)}
+	now = time.Now()
+	p.logins[handle] = &loginState{cfg: cfg, index: index, deviceCode: resp.DeviceCode, userCode: resp.UserCode,
+		identity: identity, expires: now.Add(time.Duration(resp.ExpiresIn) * time.Second),
+		interval: interval, nextPoll: now.Add(interval)}
 	return managementJSON(200, map[string]any{"login": handle, "user_code": resp.UserCode,
 		"verification_uri": resp.VerificationURI, "expires_in": resp.ExpiresIn, "interval": int(interval / time.Second)})
 }
 
 func safeVerificationURL(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Opaque == ""
+	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && u.Hostname() != "" &&
+		u.User == nil && u.Opaque == "" && u.Fragment == ""
+}
+
+func (cfg *settings) approvedVerificationURL(raw string) bool {
+	if !safeVerificationURL(raw) {
+		return false
+	}
+	if cfg.verifyURL != "" {
+		return raw == cfg.verifyURL
+	}
+	browser, _ := url.Parse(raw)
+	issuer, _ := url.Parse(cfg.deviceEndpoint)
+	return strings.EqualFold(browser.Host, issuer.Host)
+}
+
+func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client) (deviceReply, int, error) {
+	if cfg.devicePoll == "" {
+		return formRequest[deviceReply](ctx, client, cfg.deviceEndpoint, url.Values{"client_id": {cfg.clientID}})
+	}
+	prompt, status, err := jsonRequest[struct {
+		ID       string          `json:"device_auth_id"`
+		Code     string          `json:"user_code"`
+		Interval json.RawMessage `json:"interval"`
+	}](ctx, client, cfg.deviceEndpoint, map[string]string{"client_id": cfg.clientID})
+	interval := 5
+	if len(prompt.Interval) != 0 && string(prompt.Interval) != "null" {
+		seconds, parseErr := strconv.Atoi(strings.Trim(string(prompt.Interval), `"`))
+		if parseErr != nil || seconds < 1 || seconds > 300 {
+			return deviceReply{}, status, errors.New("invalid device polling interval")
+		}
+		interval = seconds
+	}
+	return deviceReply{DeviceCode: prompt.ID, UserCode: prompt.Code, VerificationURI: cfg.verifyURL,
+		ExpiresIn: 900, Interval: interval}, status, err
 }
 
 func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.ManagementResponse {
@@ -248,24 +299,22 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 	}
 	state.nextPoll = now.Add(state.interval)
 	expected, proxy, err := p.codexIdentity(index)
-	if err != nil {
-		return managementError(409, "codex_identity_unavailable")
+	if err != nil || expected != state.identity {
+		delete(p.logins, handle)
+		return managementError(409, "codex_identity_changed")
 	}
-	client, err := upstreamClient(proxy)
+	client, err := upstreamClient(cfg.proxyForAccount(proxy), cfg.caFile)
 	if err != nil {
-		return managementError(409, "invalid_account_proxy")
+		return managementError(409, "bps_transport_configuration_invalid")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	defer client.CloseIdleConnections()
-	token, status, err := formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
-		"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
-		"client_id":  {cfg.clientID}, "device_code": {state.deviceCode},
-	})
+	token, status, err := cfg.exchangeDeviceCode(ctx, client, state)
 	if err != nil {
 		return managementError(502, "bps_token_request_failed")
 	}
-	if token.Error == "authorization_pending" || token.Error == "slow_down" {
+	if token.Error == "authorization_pending" || token.Error == "deviceauth_authorization_pending" || token.Error == "slow_down" {
 		if token.Error == "slow_down" {
 			state.interval += 5 * time.Second
 			state.nextPoll = now.Add(state.interval)
@@ -291,4 +340,44 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 		return managementError(503, "bps_credential_save_failed")
 	}
 	return managementJSON(200, map[string]any{"status": "bound", "expires_at": expiry, "enabled": false})
+}
+
+func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client, state *loginState) (tokenReply, int, error) {
+	if cfg.devicePoll == "" {
+		return formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
+			"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
+			"client_id":  {cfg.clientID}, "device_code": {state.deviceCode},
+		})
+	}
+	grant, status, err := jsonRequest[struct {
+		Code      string `json:"authorization_code"`
+		Verifier  string `json:"code_verifier"`
+		Challenge string `json:"code_challenge"`
+		Error     string `json:"error"`
+	}](ctx, client, cfg.devicePoll, map[string]string{
+		"client_id": cfg.clientID, "device_auth_id": state.deviceCode, "user_code": state.userCode,
+	})
+	if status != http.StatusOK || err != nil {
+		return tokenReply{Error: grant.Error}, status, err
+	}
+	if grant.Code == "" || len(grant.Code) > 4096 || !validPKCE(grant.Verifier, grant.Challenge) {
+		return tokenReply{Error: "invalid_grant"}, http.StatusForbidden, nil
+	}
+	return formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
+		"grant_type": {"authorization_code"}, "code": {grant.Code}, "client_id": {cfg.clientID},
+		"code_verifier": {grant.Verifier}, "redirect_uri": {cfg.redirectURL},
+	})
+}
+
+func validPKCE(verifier, challenge string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for _, ch := range verifier {
+		if !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~", ch) {
+			return false
+		}
+	}
+	hash := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(hash[:]) == challenge
 }

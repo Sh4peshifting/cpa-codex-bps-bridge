@@ -121,7 +121,7 @@ func (p *Plugin) configure(body []byte) []byte {
 			"management_api": true, "frontend_auth_provider": true, "frontend_auth_provider_omit_body": true,
 			"model_router": true, "request_interceptor": true, "request_interceptor_omit_body_before": true,
 			"request_interceptor_omit_body_after": true, "request_lifecycle_plugin": true, "auth_provider": true, "model_provider": true,
-			"executor": true, "executor_model_scope": "oauth",
+			"executor": true, "executor_model_scope": "oauth", "response_interceptor": true,
 			"executor_input_formats": []string{responses}, "executor_output_formats": []string{responses},
 		},
 	})

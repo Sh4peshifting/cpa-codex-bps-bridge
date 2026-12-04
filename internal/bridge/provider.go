@@ -32,9 +32,11 @@ func (p *Plugin) providerCall(method string, body []byte) []byte {
 		return decodeCall(body, cfg.beforeExecution)
 	case pluginabi.MethodRequestComplete:
 		return decodeCall(body, func(req pluginapi.RequestCompletion) []byte {
-			p.dispatched.Delete(req.RequestID)
+			p.clearDispatch(req.RequestID)
 			return success(struct{}{})
 		})
+	case pluginabi.MethodResponseInterceptAfter:
+		return decodeCall(body, cfg.modelCatalog)
 	case pluginabi.MethodRequestInterceptAfter:
 		return success(pluginapi.RequestInterceptResponse{})
 	case pluginabi.MethodAuthParse:
@@ -73,8 +75,10 @@ func (cfg *settings) authenticate(req pluginapi.FrontendAuthRequest) []byte {
 	switch {
 	case !cfg.enabled:
 		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 503, DenyMessage: "BPS forwarding is disabled"})
+	case req.Method == http.MethodGet && req.Path == "/v1/models":
+		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
 	case req.Method != http.MethodPost || req.Path != "/v1/responses" || req.Headers.Get("Upgrade") != "":
-		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 400, DenyMessage: "BPS key supports POST /v1/responses only"})
+		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 400, DenyMessage: "BPS key supports POST /v1/responses and GET /v1/models"})
 	default:
 		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
 	}
@@ -184,4 +188,45 @@ func (cfg *settings) modelsForAuth(req pluginapi.AuthModelRequest) []byte {
 		}
 	}
 	return success(result)
+}
+
+// The scheduler's prefixed IDs stay internal. A native caller sees the normal
+// catalog, and a dedicated caller sees only models published by the BPS pool.
+func (cfg *settings) modelCatalog(req pluginapi.ResponseInterceptRequest) []byte {
+	var response pluginapi.ResponseInterceptResponse
+	if req.Kind != pluginapi.ResponseInterceptKindModelList {
+		return success(response)
+	}
+	var catalog map[string]json.RawMessage
+	var data []json.RawMessage
+	if json.Unmarshal(req.Body, &catalog) != nil || json.Unmarshal(catalog["data"], &data) != nil || data == nil {
+		return success(response)
+	}
+	bps := cfg.authenticated(req.Metadata)
+	changed := bps
+	filtered := make([]json.RawMessage, 0, len(data))
+	for _, item := range data {
+		var model map[string]json.RawMessage
+		var id string
+		_ = json.Unmarshal(item, &model)
+		_ = json.Unmarshal(model["id"], &id)
+		name, internal := strings.CutPrefix(id, providerPrefix)
+		if !internal {
+			if !bps {
+				filtered = append(filtered, item)
+			}
+			continue
+		}
+		changed = true
+		if bps && cfg.hasModel(name) {
+			model["id"], _ = json.Marshal(name)
+			updated, _ := json.Marshal(model)
+			filtered = append(filtered, updated)
+		}
+	}
+	if changed {
+		catalog["data"], _ = json.Marshal(filtered)
+		response.Body, _ = json.Marshal(catalog)
+	}
+	return success(response)
 }

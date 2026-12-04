@@ -3,10 +3,13 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -33,7 +36,14 @@ type streamMessage struct {
 	Error    *pluginabi.Error `json:"error_detail,omitempty"`
 }
 
-func upstreamClient(proxy string) (*http.Client, error) {
+func (cfg *settings) proxyForAccount(accountProxy string) string {
+	if accountProxy != "" {
+		return accountProxy
+	}
+	return cfg.fallbackProxy
+}
+
+func upstreamClient(proxy, caFile string) (*http.Client, error) {
 	if !validProxy(proxy) {
 		return nil, errors.New("invalid approved upstream proxy")
 	}
@@ -46,6 +56,20 @@ func upstreamClient(proxy string) (*http.Client, error) {
 			return nil, err
 		}
 		transport.Proxy = http.ProxyURL(parsed)
+	}
+	if caFile != "" {
+		roots, err := x509.SystemCertPool()
+		if err != nil {
+			return nil, errors.New("upstream certificate trust store unavailable")
+		}
+		certificates, err := os.ReadFile(caFile)
+		if err != nil || !roots.AppendCertsFromPEM(certificates) {
+			return nil, errors.New("invalid approved upstream CA certificate bundle")
+		}
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		transport.TLSClientConfig.RootCAs = roots
 	}
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -112,8 +136,9 @@ func (p *Plugin) beginGeneration(req executorRequest) (context.Context, context.
 	if req.SourceFormat != responses || !cfg.hasModel(model) || req.Alt != "" {
 		return failure(400, "bps_unsupported", "this BPS model or operation is unavailable")
 	}
-	if req.CallbackID == "" {
-		return failure(500, "bps_host_incompatible", "CPA did not provide request cancellation")
+	requestID, _ := req.Metadata["request_id"].(string)
+	if req.CallbackID == "" || requestID == "" {
+		return failure(500, "bps_host_incompatible", "CPA did not provide request lifecycle and cancellation")
 	}
 	cred, ok := parseCredential(req.StorageJSON)
 	if !ok || cred.Disabled || !cred.matchesSettings(cfg) || !cred.Expires.After(time.Now()) {
@@ -131,6 +156,9 @@ func (p *Plugin) beginGeneration(req executorRequest) (context.Context, context.
 	if err != nil {
 		return failure(400, "bps_unsupported_request", err.Error())
 	}
+	if _, exists := p.dispatched.Load(requestID); exists {
+		return failure(409, "bps_replay_blocked", "this BPS request has already been dispatched")
+	}
 	select {
 	case p.active <- struct{}{}:
 	default:
@@ -139,10 +167,10 @@ func (p *Plugin) beginGeneration(req executorRequest) (context.Context, context.
 	ctx, end := context.WithTimeout(context.Background(), time.Duration(cfg.timeoutSeconds)*time.Second)
 	cancel := func() { end(); <-p.active }
 	go p.watchCancellation(ctx, end, req.CallbackID)
-	client, err := upstreamClient(proxy)
+	client, err := upstreamClient(cfg.proxyForAccount(proxy), cfg.caFile)
 	if err != nil {
 		cancel()
-		return failure(400, "bps_proxy", "invalid BPS account proxy")
+		return failure(400, "bps_proxy", "invalid BPS proxy or TLS configuration")
 	}
 	client.CloseIdleConnections()
 	headers := http.Header{
@@ -169,24 +197,25 @@ func (p *Plugin) beginGeneration(req executorRequest) (context.Context, context.
 		return failure(httpStatus, "bps_upstream_refused", "BPS WebSocket connection failed")
 	}
 	conn.SetReadLimit(maxEventBytes)
-	requestID, _ := req.Metadata["request_id"].(string)
-	if requestID == "" {
-		conn.CloseNow()
-		cancel()
-		return failure(500, "bps_host_incompatible", "CPA did not provide a request lifecycle identifier")
-	}
-	if _, exists := p.dispatched.LoadOrStore(requestID, struct{}{}); exists {
+	timer := time.AfterFunc(15*time.Minute, func() { p.dispatched.Delete(requestID) })
+	if _, exists := p.dispatched.LoadOrStore(requestID, timer); exists {
+		timer.Stop()
 		conn.CloseNow()
 		cancel()
 		return failure(409, "bps_replay_blocked", "this BPS request has already been dispatched")
 	}
-	time.AfterFunc(15*time.Minute, func() { p.dispatched.Delete(requestID) })
 	if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
 		conn.CloseNow()
 		cancel()
 		return failure(502, "bps_send_failed", "BPS request delivery failed")
 	}
 	return ctx, cancel, conn, nil
+}
+
+func (p *Plugin) clearDispatch(requestID string) {
+	if timer, ok := p.dispatched.LoadAndDelete(requestID); ok {
+		timer.(*time.Timer).Stop()
+	}
 }
 
 func (p *Plugin) watchCancellation(ctx context.Context, cancel context.CancelFunc, callbackID string) {
@@ -220,6 +249,8 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 		var event struct {
 			Type     string          `json:"type"`
 			Response json.RawMessage `json:"response"`
+			Item     json.RawMessage `json:"item"`
+			Part     json.RawMessage `json:"part"`
 			Status   json.RawMessage `json:"status"`
 		}
 		if json.Unmarshal(payload, &event) != nil {
@@ -241,15 +272,37 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 				Output []json.RawMessage `json:"output"`
 			}
 			if json.Unmarshal(event.Response, &terminal) != nil || terminal.ID == "" ||
-				terminal.Status != "completed" || terminal.Output == nil {
+				terminal.Status != "completed" || terminal.Output == nil || !textOutputItems(terminal.Output) {
 				return fail(502, "bps_invalid_terminal", "BPS returned an invalid completion event")
 			}
-		case "response.created", "response.in_progress", "response.output_item.added", "response.output_item.done",
-			"response.content_part.added", "response.content_part.done", "response.output_text.delta", "response.output_text.done",
+		case "response.created", "response.in_progress":
+			var initial struct {
+				Output []json.RawMessage `json:"output"`
+			}
+			if json.Unmarshal(event.Response, &initial) != nil || !textOutputItems(initial.Output) {
+				return fail(502, "bps_unsupported_output", "BPS did not return a supported text response")
+			}
+		case "response.output_item.added", "response.output_item.done":
+			if !textOutputItems([]json.RawMessage{event.Item}) {
+				return fail(502, "bps_unsupported_output", "BPS returned a tool call or unsupported content")
+			}
+		case "response.content_part.added", "response.content_part.done":
+			if !isTextPart(event.Part) {
+				return fail(502, "bps_unsupported_output", "BPS returned unsupported content")
+			}
+		case "response.output_text.delta", "response.output_text.done",
 			"response.refusal.delta", "response.refusal.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
 			"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done":
 		default:
 			return fail(502, "bps_unsupported_event", "BPS returned an event unsupported by the text bridge")
+		}
+		// Cursor and resume fields are internal to the upstream transport.
+		if bytes.Contains(payload, []byte("basispoints_")) {
+			var fields map[string]json.RawMessage
+			_ = json.Unmarshal(payload, &fields)
+			delete(fields, "basispoints_replay_cursor")
+			delete(fields, "basispoints_resume_token")
+			payload, _ = json.Marshal(fields)
 		}
 		// Compact so a single upstream event always occupies one SSE data line.
 		var compact bytes.Buffer
@@ -260,4 +313,30 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 			return event.Response, nil
 		}
 	}
+}
+
+func textOutputItems(output []json.RawMessage) bool {
+	for _, raw := range output {
+		var item struct {
+			Type    string            `json:"type"`
+			Content []json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(raw, &item) != nil || (item.Type != "message" && item.Type != "reasoning") {
+			return false
+		}
+		for _, part := range item.Content {
+			if !isTextPart(part) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isTextPart(raw json.RawMessage) bool {
+	var part struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(raw, &part) == nil &&
+		(part.Type == "output_text" || part.Type == "refusal" || part.Type == "summary_text")
 }
