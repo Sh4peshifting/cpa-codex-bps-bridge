@@ -100,7 +100,7 @@ jobs:
           CC: clang
         run: |
           go build -mod=readonly -buildmode=c-shared -o "$RUNNER_TEMP/bps-arm64.dylib" ./cmd/bridge
-          xcrun lipo -verify_arch arm64 "$RUNNER_TEMP/bps-arm64.dylib"
+          test "$(xcrun lipo -archs "$RUNNER_TEMP/bps-arm64.dylib")" = arm64
       - name: Save verified ZIP
         if: github.ref_type == 'tag'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
