@@ -9,7 +9,7 @@ CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将
 3. 在管理面板的 **CPA Codex BPS Bridge** 菜单中为相应 Codex 账号完成独立 BPS 设备码授权。插件核对账号、用户和工作区，将 BPS 凭据写入单独的宿主认证文件。授权完成后单独启用该账号，再通过插件配置开启 `bps-enabled`。
 4. 客户端继续调用现有 `POST /v1/responses`，请求的 `model` 保持原值，将客户端 Bearer Key 换成专用 BPS Key。BPS 请求在关闭、过期、模型不可用或上游失败时返回错误。
 
-当前支持 HTTP Responses 的流式 SSE 和非流式文本、完整文本历史、instructions 与指定 reasoning effort。高级工具、图片、结构化输出、客户端 WebSocket 和跨请求引用会明确拒绝。部署需要服务方对客户端、接口和账号用法的许可。真实 BPS 授权和生成需另行验证。 [运维与兼容性](docs/operations.md) · [架构](docs/architecture.md)
+当前支持 HTTP Responses 的流式 SSE、非流式 JSON、完整历史、instructions、指定 reasoning effort，以及由客户端执行的单次函数调用和文本结果回传。托管工具、并行工具、图片、结构化输出、客户端 WebSocket 和跨请求引用会明确拒绝。部署需要服务方对客户端、接口和账号用法的许可。真实 BPS 授权和生成需另行验证。 [运维与兼容性](docs/operations.md) · [架构](docs/architecture.md)
 
 ## 构建
 

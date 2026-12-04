@@ -22,11 +22,13 @@ curl --no-buffer "$CPA_BASE/v1/responses" \
 
 为每个实际可用的原模型名建立 `bps-models` 白名单。插件将 `cpa-bps/` 作为内部模型 ID 前缀，留给 BPS Provider 使用。修改普通 Key 或这些专用配置之前先验证租户、允许模型和账号边界。
 
+函数调用使用 `tools` 中的 `type: "function"`、`tool_choice: "auto"` 和 `parallel_tool_calls: false`。客户端收到 `function_call` 后，可执行函数并发起下一次请求，在完整历史中带上函数调用和对应 `call_id` 的 `function_call_output`。结果可用字符串或 `input_text` 片段。`tool_choice: "none"` 可停用新调用。托管工具、自定义输入工具、强制选定函数和 `strict: true` 暂不支持。
+
 ## OAuth 与传输
 
 - 按服务方授权提供 `bps-client-id`、`bps-audience`、`bps-device-url`、`bps-token-url` 和 `bps-introspection-url`。独立授权的设备码流程遵循 RFC 8628，配置 `bps-device-poll-url`、`bps-device-verification-url` 和 `bps-oauth-redirect-url` 后，可使用开源项目所参考的 BPS JSON 轮询与 PKCE 授权码交换。服务端检测 PKCE 不匹配、上游拒绝和验证码过期。
 - 验证端点需要返回当前有效的 Bearer 凭据的 `active`、`client_id`、`aud`、`sub`、`exp`、`account_id`、`user_id` 和 `workspace_id`。服务方、配置的应用及三个身份字段匹配后进入「已绑定、待启用」。真实生成权限以实际请求为准。
-- `bps-websocket-url` 使用经过批准的 WSS 地址。协议实现按已验证的文本请求与事件子集工作。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。服务若要求它自己批准的客户端配置，需按服务方的集成约定验证。
+- `bps-websocket-url` 使用经过批准的 WSS 地址。协议实现覆盖已模拟验证的文本与客户端函数事件。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。服务若要求它自己批准的客户端配置，需按服务方的集成约定验证。
 - OAuth 和 WSS 优先使用绑定 Codex 文件中显式的 `proxy_url`。没有该字段时使用可选的 `bps-proxy-url`，两者都没有时遵循进程代理环境。可通过 `bps-ca-file` 提供批准的 PEM CA，用于私有证书链。全部请求仍校验证书和服务主机。
 - 本插件通过 CPA 的 `host.auth.save` 保存独立 BPS 记录。CPA 以 `0600` 请求创建新文件。v8.1.15 的回调采用直接文件写入，部署应备份并保持宿主目录访问受限。浏览器 API 返回账号状态、到期时间和一次性授权提示。BPS 没有开启自动刷新，到期后重新授权。
 - 删除原文件后，执行器立即拒绝已有绑定。下一次管理列表读取会尝试把孤立 BPS 记录替换为停用的空凭据，保留宿主可识别的停用记录。管理接口也可以主动解绑。

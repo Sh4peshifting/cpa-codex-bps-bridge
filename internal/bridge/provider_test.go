@@ -61,18 +61,18 @@ func TestTextFrameKeepsOriginalModelAndInstructions(t *testing.T) {
 		Effort string    `json:"reasoning_effort"`
 		Input  []message `json:"input"`
 	}
-	if err := json.Unmarshal(frame, &request); err != nil {
+	if err := json.Unmarshal(frame.payload, &request); err != nil {
 		t.Fatal(err)
 	}
 	if request.Model != "gpt-fixture" || request.Effort != "xhigh" ||
 		len(request.Input) != 3 || request.Input[0].Content[0].Text != "keep the original" ||
 		request.Input[2].Content[0].Text != "two" {
-		t.Fatalf("unexpected frame: %s", frame)
+		t.Fatalf("unexpected frame: %s", frame.payload)
 	}
 	if _, err := prepareFrame(raw, "else"); err == nil {
 		t.Fatal("accepted changed model")
 	}
-	for _, extra := range []string{`"previous_response_id":"abc"`, `"tools":[{"type":"function","name":"x"}]`, `"store":true`} {
+	for _, extra := range []string{`"previous_response_id":"abc"`, `"tools":[{"type":"web_search"}]`, `"store":true`} {
 		raw := []byte(`{"model":"gpt-fixture","input":"prompt",` + extra + `}`)
 		if _, err := prepareFrame(raw, "gpt-fixture"); err == nil {
 			t.Fatalf("accepted unsupported field %s", extra)

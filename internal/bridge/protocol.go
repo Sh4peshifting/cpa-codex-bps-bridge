@@ -23,25 +23,26 @@ func textMessage(role, text string) message {
 	return message{"message", role, []content{{"input_text", text}}}
 }
 
-func prepareFrame(raw []byte, model string) ([]byte, error) {
+type preparedFrame struct {
+	payload   []byte
+	functions map[string]bool
+}
+
+func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 	var fields map[string]json.RawMessage
 	if len(raw) > 2<<20 || json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return nil, errors.New("invalid Responses request")
 	}
 	for key, value := range fields {
 		switch key {
-		case "model", "input", "instructions", "stream", "reasoning", "reasoning_effort":
+		case "model", "input", "instructions", "stream", "reasoning", "reasoning_effort", "tools", "tool_choice":
 		case "store", "background", "parallel_tool_calls":
 			if !bytes.Equal(value, []byte("false")) && !bytes.Equal(value, []byte("null")) {
 				return nil, errors.New("BPS cannot preserve the requested Responses options")
 			}
-		case "tools", "include":
+		case "include":
 			if !bytes.Equal(value, []byte("[]")) && !bytes.Equal(value, []byte("null")) {
-				return nil, errors.New("BPS supports text generation only in this version")
-			}
-		case "tool_choice":
-			if !bytes.Equal(value, []byte(`"none"`)) && !bytes.Equal(value, []byte("null")) {
-				return nil, errors.New("BPS tool selection is unavailable")
+				return nil, errors.New("BPS does not support additional response fields")
 			}
 		default:
 			return nil, errors.New("the request contains a Responses field unsupported by BPS")
@@ -52,7 +53,11 @@ func prepareFrame(raw []byte, model string) ([]byte, error) {
 		return nil, errors.New("BPS upstream model must match the requested model")
 	}
 
-	var input []message
+	functions, toolInstructions, err := prepareFunctions(fields["tools"], fields["tool_choice"])
+	if err != nil {
+		return nil, err
+	}
+	var input []any
 	if rawInstructions := fields["instructions"]; len(rawInstructions) > 0 {
 		var instructions string
 		if json.Unmarshal(rawInstructions, &instructions) != nil {
@@ -62,6 +67,9 @@ func prepareFrame(raw []byte, model string) ([]byte, error) {
 			input = append(input, textMessage("developer", instructions))
 		}
 	}
+	if toolInstructions != "" {
+		input = append(input, textMessage("developer", toolInstructions))
+	}
 	var text string
 	rawInput := bytes.TrimSpace(fields["input"])
 	if len(rawInput) > 0 && rawInput[0] == '"' && json.Unmarshal(rawInput, &text) == nil {
@@ -69,14 +77,30 @@ func prepareFrame(raw []byte, model string) ([]byte, error) {
 	} else {
 		var items []map[string]json.RawMessage
 		if json.Unmarshal(rawInput, &items) != nil || len(items) == 0 {
-			return nil, errors.New("BPS requires text input or a full text message history")
+			return nil, errors.New("BPS requires text input or a full conversation history")
 		}
+		calls := make(map[string]bool)
 		for _, item := range items {
+			var kind string
+			_ = json.Unmarshal(item["type"], &kind)
+			if kind == "function_call" || kind == "function_call_output" {
+				converted, err := functionHistory(item, kind, calls)
+				if err != nil {
+					return nil, err
+				}
+				input = append(input, converted)
+				continue
+			}
 			converted, err := historyMessage(item)
 			if err != nil {
 				return nil, err
 			}
 			input = append(input, converted)
+		}
+		for _, completed := range calls {
+			if !completed {
+				return nil, errors.New("BPS function history must include the result of each call")
+			}
 		}
 	}
 	effort := "medium"
@@ -90,16 +114,20 @@ func prepareFrame(raw []byte, model string) ([]byte, error) {
 		return nil, errors.New("BPS reasoning effort must be text")
 	}
 	switch effort {
-	case "low", "medium", "high", "xhigh":
+	case "low", "medium", "high", "xhigh", "max":
 	default:
 		return nil, errors.New("requested BPS reasoning effort is unsupported")
 	}
-	return json.Marshal(map[string]any{
+	payload, err := json.Marshal(map[string]any{
 		"type": "response.create", "basispoints_request_id": nonce(),
 		"model": model, "model_selection": "explicit", "reasoning_effort": effort,
 		"input": input, "stream": true, "store": false,
 		"metadata": map[string]string{"task_id": nonce(), "turn_id": nonce(), "agent_iteration": "1"},
 	})
+	if len(payload) > 2<<20 {
+		return nil, errors.New("converted BPS request exceeds the size limit")
+	}
+	return &preparedFrame{payload: payload, functions: functions}, err
 }
 
 func nonce() string {

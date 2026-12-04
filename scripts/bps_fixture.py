@@ -133,7 +133,8 @@ def mock_bps(directory):
             frame = read_frame(self.rfile)
             assert frame["model"] == "fixture" and frame["type"] == "response.create"
             requests.append(frame)
-            if frame["input"][0]["content"][0]["text"] == "cancellation fixture":
+            prompt = next(item["content"][0]["text"] for item in frame["input"] if item.get("role") == "user")
+            if prompt == "cancellation fixture":
                 send_frame(self.wfile, {"type": "response.output_text.delta", "delta": "cancel-ready"})
                 self.connection.settimeout(10)
                 try:
@@ -147,6 +148,33 @@ def mock_bps(directory):
             response = {"id": "resp_bps_fixture", "object": "response", "model": "fixture",
                         "status": "completed", "output": [{"type": "message", "role": "assistant",
                         "content": [{"type": "output_text", "text": "bps-stream-fixture"}]}]}
+            if prompt in ("function fixture", "invalid function fixture"):
+                catalog = frame["input"][0]["content"][0]["text"]
+                assert '"name":"lookup"' in catalog and "tools" not in frame
+                calls = [item for item in frame["input"] if item["type"] == "function_call"]
+                if calls:
+                    [call] = calls
+                    assert call["name"] == "run_officejs" and call["call_id"] == "call_fixture"
+                    assert json.loads(json.loads(call["arguments"])["code"]) == {"name": "lookup", "arguments": {"key": "example"}}
+                    result = frame["input"][-1]
+                    assert result["type"] == "function_call_output" and result["call_id"] == call["call_id"]
+                    assert result["output"] == "lookup result"
+                    response["output"][0]["content"][0]["text"] = "used lookup result"
+                else:
+                    name = "lookup" if prompt == "function fixture" else "undeclared"
+                    args = json.dumps({"code": json.dumps({"name": name, "arguments": {"key": "example"}})})
+                    native = {"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+                              "status": "completed", "name": "run_officejs", "arguments": args}
+                    response["output"] = [native]
+                    if name == "lookup":
+                        send_frame(self.wfile, {"type": "response.output_item.added", "output_index": 0,
+                                               "item": {**native, "arguments": "", "status": "in_progress"}})
+                        send_frame(self.wfile, {"type": "response.function_call_arguments.delta", "output_index": 0,
+                                               "item_id": native["id"], "delta": args})
+                        send_frame(self.wfile, {"type": "response.output_item.done", "output_index": 0, "item": native})
+                send_frame(self.wfile, {"type": "response.completed", "response": response})
+                self.close_connection = True
+                return
             send_frame(self.wfile, {"type": "basispoints.response.heartbeat"})
             send_frame(self.wfile, {"type": "response.output_text.delta", "delta": "bps-stream-fixture"})
             send_frame(self.wfile, {"type": "response.completed", "response": response})

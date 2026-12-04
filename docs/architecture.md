@@ -15,6 +15,10 @@ BPS 开关和账号开关默认关闭。已选择 BPS 的请求在开关关闭�
 
 服务方授权的设备码流程使用单独客户端。CPA 中现有 Codex 文件只提供可核对的账号、用户和工作区身份。插件通过已配置的受信任验证端点核对 BPS 凭据的有效性、客户端、受众和身份，然后将独立 BPS 认证记录存入宿主管理的认证目录。绑定和重新授权后默认停用该账号。
 
+## 客户端函数
+
+插件用 BPS `run_officejs` 的 JSON 信封承载单次客户端函数调用。只向客户端返回完整的 JSON 对象参数以及当前请求中声明的函数。SSE 增量等到完整参数通过校验后一并发送。后续请求要发送完整历史，包含原 `function_call` 和使用同一个 `call_id` 的文本 `function_call_output`。插件据此重建上游历史，函数由客户端执行。
+
 ## macOS 加载
 
 基线故障堆栈显示，两个 Go 运行时在同一线程经过 C ABI 直接交叉进入时，插件的栈扩展遇到了来自宿主映像的返回地址。macOS 的 Go 运行时使用固定的线程本地槽读取当前 goroutine。动态库由纯 C 接进入口转发 Go RPC，并在未携带另一个 Go 运行时状态的 C 线程上执行回调。宿主仍提供原有 ABI，按原分配方释放缓冲区。兼容性以对应平台的真实宿主结果为准。 [原始失败日志](https://github.com/bul1horn/cpa-codex-bps-bridge/actions/runs/47189795941/job/144551798868) · [Go AMD64 回调](https://github.com/golang/go/blob/go1.26.10/src/runtime/asm_amd64.s#L1063) · [Go ARM64 TLS](https://github.com/golang/go/blob/go1.26.10/src/runtime/tls_arm64.s#L22)

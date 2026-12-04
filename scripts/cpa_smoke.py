@@ -346,10 +346,27 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
                              body={**text, "stream": False})
     assert status == 200 and obj["id"] == "resp_bps_fixture", (status, obj)
     status, _, _ = request(base, "/v1/responses", key=bps_key, method="POST",
-                           body={**text, "tools": [{"type": "function", "name": "unsupported"}]})
+                           body={**text, "tools": [{"type": "web_search"}]})
     assert status == 400 and len(upstream_frames) == 2
     status, body, _ = request(base, "/v1/responses", key=app_key, method="POST", body=text)
     assert status == 200 and b"native-stream-fixture" in body and len(upstream_frames) == 2
+    functions = {**text, "input": "function fixture", "tool_choice": "auto", "parallel_tool_calls": False,
+                 "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}
+    status, events, _ = request(base, "/v1/responses", key=bps_key, method="POST", body=functions)
+    assert status == 200 and b"run_officejs" not in events, (status, events)
+    events = [json.loads(line[6:]) for line in events.splitlines() if line.startswith(b"data: {")]
+    assert [event["type"] for event in events] == ["response.output_item.added", "response.function_call_arguments.delta",
+                                                   "response.function_call_arguments.done", "response.output_item.done",
+                                                   "response.completed"], events
+    assert [event["sequence_number"] for event in events] == list(range(len(events))), events
+    call = events[-1]["response"]["output"][0]
+    assert call == events[-2]["item"] and call["name"] == "lookup" and call["call_id"] == "call_fixture"
+    assert json.loads(call["arguments"]) == {"key": "example"}
+    history = [{"role": "user", "content": "function fixture"}, call,
+               {"type": "function_call_output", "call_id": call["call_id"], "output": "lookup result"}]
+    status, obj, _ = request(base, "/v1/responses", key=bps_key, method="POST",
+                             body={**functions, "stream": False, "input": history})
+    assert status == 200 and obj["output"][0]["content"][0]["text"] == "used lookup result", (status, obj)
     # Drop the client TCP connection after one emitted delta. The loopback
     # upstream observes its transport closing through the CPA host callback.
     addr = urlsplit(base)
@@ -366,6 +383,9 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
             data += part
         client.shutdown(socket.SHUT_RDWR)
     assert canceled.wait(7), "CPA client cancellation did not close the BPS connection"
+    status, _, _ = request(base, "/v1/responses", key=bps_key, method="POST",
+                           body={**functions, "stream": False, "input": "invalid function fixture"})
+    assert status == 502, status
     assert auth("toggle", enabled=False)[0] == 200
     (auths / "active.json").unlink()
 
@@ -376,7 +396,7 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
         entry = json.loads(credential_path.read_text(encoding="utf-8"))
         assert entry["disabled"] and not entry.get("access_token")
     eventually(credential_cleared)
-    print("CPA dedicated Key, PKCE, identity binding, mock BPS SSE and credential cleanup verified")
+    print("CPA dedicated Key, PKCE, identity binding, mock BPS SSE, function round trip and credential cleanup verified")
 
 
 def main():

@@ -36,6 +36,13 @@ type streamMessage struct {
 	Error    *pluginabi.Error `json:"error_detail,omitempty"`
 }
 
+type generation struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	conn      *websocket.Conn
+	functions map[string]bool
+}
+
 func (cfg *settings) proxyForAccount(accountProxy string) string {
 	if accountProxy != "" {
 		return accountProxy
@@ -88,19 +95,19 @@ func (p *Plugin) executeStream(req executorRequest) []byte {
 	if req.StreamID == "" {
 		return executorError(500, "bps_host_incompatible", "CPA did not allocate a streaming handle")
 	}
-	ctx, cancel, conn, failure := p.beginGeneration(req)
+	run, failure := p.beginGeneration(req)
 	if failure != nil {
 		return executorError(failure.HTTPStatus, failure.Code, failure.Message)
 	}
 	go func() {
-		defer cancel()
-		defer conn.CloseNow()
-		_, problem := readGeneration(ctx, conn, func(payload []byte) error {
+		defer run.cancel()
+		defer run.conn.CloseNow()
+		_, problem := run.read(func(payload []byte) error {
 			frame := append(append([]byte("data: "), payload...), '\n', '\n')
 			_, err := hostResult[struct{}](p, pluginabi.MethodHostStreamEmit, streamMessage{StreamID: req.StreamID, Payload: frame})
 			return err
 		})
-		if ctx.Err() != context.Canceled {
+		if run.ctx.Err() != context.Canceled {
 			_, _ = hostResult[struct{}](p, pluginabi.MethodHostStreamClose, streamMessage{StreamID: req.StreamID, Error: problem})
 		}
 	}()
@@ -108,22 +115,22 @@ func (p *Plugin) executeStream(req executorRequest) []byte {
 }
 
 func (p *Plugin) execute(req executorRequest) []byte {
-	ctx, cancel, conn, failure := p.beginGeneration(req)
+	run, failure := p.beginGeneration(req)
 	if failure != nil {
 		return executorError(failure.HTTPStatus, failure.Code, failure.Message)
 	}
-	defer cancel()
-	defer conn.CloseNow()
-	response, failure := readGeneration(ctx, conn, func([]byte) error { return nil })
+	defer run.cancel()
+	defer run.conn.CloseNow()
+	response, failure := run.read(func([]byte) error { return nil })
 	if failure != nil {
 		return executorError(failure.HTTPStatus, failure.Code, failure.Message)
 	}
 	return success(pluginapi.ExecutorResponse{Payload: response, Headers: http.Header{"Content-Type": {"application/json"}}})
 }
 
-func (p *Plugin) beginGeneration(req executorRequest) (context.Context, context.CancelFunc, *websocket.Conn, *pluginabi.Error) {
-	failure := func(status int, code, message string) (context.Context, context.CancelFunc, *websocket.Conn, *pluginabi.Error) {
-		return nil, nil, nil, &pluginabi.Error{Code: code, Message: message, HTTPStatus: status}
+func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.Error) {
+	failure := func(status int, code, message string) (*generation, *pluginabi.Error) {
+		return nil, &pluginabi.Error{Code: code, Message: message, HTTPStatus: status}
 	}
 	cfg := p.settings.Load()
 	if !cfg.authenticated(req.Metadata) || req.AuthProvider != provider || !cfg.enabled {
@@ -204,12 +211,12 @@ func (p *Plugin) beginGeneration(req executorRequest) (context.Context, context.
 		cancel()
 		return failure(409, "bps_replay_blocked", "this BPS request has already been dispatched")
 	}
-	if err := conn.Write(ctx, websocket.MessageText, frame); err != nil {
+	if err := conn.Write(ctx, websocket.MessageText, frame.payload); err != nil {
 		conn.CloseNow()
 		cancel()
 		return failure(502, "bps_send_failed", "BPS request delivery failed")
 	}
-	return ctx, cancel, conn, nil
+	return &generation{ctx: ctx, cancel: cancel, conn: conn, functions: frame.functions}, nil
 }
 
 func (p *Plugin) clearDispatch(requestID string) {
@@ -229,15 +236,29 @@ func (p *Plugin) watchCancellation(ctx context.Context, cancel context.CancelFun
 	}
 }
 
-func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte) error) ([]byte, *pluginabi.Error) {
+func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 	fail := func(status int, code, message string) ([]byte, *pluginabi.Error) {
 		return nil, &pluginabi.Error{HTTPStatus: status, Code: code, Message: message}
 	}
-	total := 0
+	total, sequence := 0, 0
+	relay := functionRelay{allowed: g.functions}
+	errDelivery := errors.New("BPS event could not be delivered")
+	send := func(event map[string]any) error {
+		event["sequence_number"] = sequence
+		sequence++
+		data, err := json.Marshal(event)
+		if err != nil || emit(data) != nil {
+			return errDelivery
+		}
+		return nil
+	}
+	invalidFunction := func() ([]byte, *pluginabi.Error) {
+		return fail(502, "bps_unsupported_output", errFunction.Error())
+	}
 	for {
-		kind, payload, err := conn.Read(ctx)
+		kind, payload, err := g.conn.Read(g.ctx)
 		if err != nil {
-			if ctx.Err() == context.DeadlineExceeded {
+			if g.ctx.Err() == context.DeadlineExceeded {
 				return fail(504, "bps_timeout", "BPS generation exceeded its deadline")
 			}
 			return fail(502, pluginabi.ErrorCodeStreamTruncated, "BPS closed without a terminal event")
@@ -247,11 +268,13 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 			return fail(502, "bps_invalid_event", "BPS event stream exceeded the accepted format or size")
 		}
 		var event struct {
-			Type     string          `json:"type"`
-			Response json.RawMessage `json:"response"`
-			Item     json.RawMessage `json:"item"`
-			Part     json.RawMessage `json:"part"`
-			Status   json.RawMessage `json:"status"`
+			Type        string          `json:"type"`
+			Response    json.RawMessage `json:"response"`
+			Item        json.RawMessage `json:"item"`
+			ItemID      string          `json:"item_id"`
+			OutputIndex *int            `json:"output_index"`
+			Part        json.RawMessage `json:"part"`
+			Status      json.RawMessage `json:"status"`
 		}
 		if json.Unmarshal(payload, &event) != nil {
 			return fail(502, "bps_invalid_event", "BPS returned an invalid event")
@@ -266,15 +289,17 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 			}
 			return fail(code, "bps_generation_failed", "BPS returned a terminal generation error")
 		case "response.completed":
-			var terminal struct {
-				ID     string            `json:"id"`
-				Status string            `json:"status"`
-				Output []json.RawMessage `json:"output"`
+			response, err := relay.complete(event.Response, send)
+			if err != nil {
+				if errors.Is(err, errFunction) {
+					return invalidFunction()
+				}
+				if errors.Is(err, errDelivery) {
+					return fail(502, "bps_stream_delivery", errDelivery.Error())
+				}
+				return fail(502, "bps_invalid_terminal", errTerminal.Error())
 			}
-			if json.Unmarshal(event.Response, &terminal) != nil || terminal.ID == "" ||
-				terminal.Status != "completed" || terminal.Output == nil || !textOutputItems(terminal.Output) {
-				return fail(502, "bps_invalid_terminal", "BPS returned an invalid completion event")
-			}
+			event.Response = response
 		case "response.created", "response.in_progress":
 			var initial struct {
 				Output []json.RawMessage `json:"output"`
@@ -283,9 +308,34 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 				return fail(502, "bps_unsupported_output", "BPS did not return a supported text response")
 			}
 		case "response.output_item.added", "response.output_item.done":
-			if !textOutputItems([]json.RawMessage{event.Item}) {
-				return fail(502, "bps_unsupported_output", "BPS returned a tool call or unsupported content")
+			var native functionCall
+			if json.Unmarshal(event.Item, &native) == nil && native.Type == "function_call" {
+				if event.OutputIndex == nil {
+					return invalidFunction()
+				}
+				if event.Type == "response.output_item.added" {
+					err = relay.start(native, *event.OutputIndex)
+				} else {
+					_, err = relay.finish(native, *event.OutputIndex, send)
+				}
+				if err != nil {
+					if errors.Is(err, errDelivery) {
+						return fail(502, "bps_stream_delivery", errDelivery.Error())
+					}
+					return invalidFunction()
+				}
+				continue
 			}
+			if !textOutputItems([]json.RawMessage{event.Item}) {
+				return fail(502, "bps_unsupported_output", "BPS returned unsupported content")
+			}
+		case "response.function_call_arguments.delta", "response.function_call_arguments.done":
+			// Wait for the complete native item before exposing validated client arguments.
+			if relay.started.ID == "" || relay.completed.ID != "" || event.ItemID != relay.started.ID ||
+				event.OutputIndex == nil || *event.OutputIndex != relay.index {
+				return invalidFunction()
+			}
+			continue
 		case "response.content_part.added", "response.content_part.done":
 			if !isTextPart(event.Part) {
 				return fail(502, "bps_unsupported_output", "BPS returned unsupported content")
@@ -294,14 +344,21 @@ func readGeneration(ctx context.Context, conn *websocket.Conn, emit func([]byte)
 			"response.refusal.delta", "response.refusal.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
 			"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done":
 		default:
-			return fail(502, "bps_unsupported_event", "BPS returned an event unsupported by the text bridge")
+			return fail(502, "bps_unsupported_event", "BPS returned an unsupported event")
 		}
 		// Cursor and resume fields are internal to the upstream transport.
-		if bytes.Contains(payload, []byte("basispoints_")) {
+		if len(relay.allowed) > 0 || bytes.Contains(payload, []byte("basispoints_")) {
 			var fields map[string]json.RawMessage
 			_ = json.Unmarshal(payload, &fields)
 			delete(fields, "basispoints_replay_cursor")
 			delete(fields, "basispoints_resume_token")
+			if len(relay.allowed) > 0 {
+				fields["sequence_number"] = strconv.AppendInt(nil, int64(sequence), 10)
+				sequence++
+				if event.Type == "response.completed" {
+					fields["response"] = event.Response
+				}
+			}
 			payload, _ = json.Marshal(fields)
 		}
 		// Compact so a single upstream event always occupies one SSE data line.
