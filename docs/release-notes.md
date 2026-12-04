@@ -1,14 +1,13 @@
 # CPA Codex BPS Bridge
 
-This version provides read-only Codex account diagnostics for CLIProxyAPI. It
-includes server-side search and pagination, native management authentication,
-and a same-origin resource page in Management Center.
+This version adds an independent BPS provider for CLIProxyAPI v8.1.15. The
+dedicated CPA caller key selects BPS for supported model names. Existing
+Codex model names are accepted for HTTP Responses requests.
 
-- Tested host and panel are CLIProxyAPI v8.1.14 and Management Center v1.29.5.
-- Linux and Windows support amd64 and arm64. The root-level plugin library
-  is `cpa-codex-bps-bridge.so` on Linux and `cpa-codex-bps-bridge.dll` on
-  Windows. Each bundle also includes LICENSE and NOTICE. Check the archive
-  against `checksums.txt`.
-- BPS requests and OAuth are unavailable. This version does not register
-  a model, provider, scheduler or request interceptor.
-- See [installation, upgrade, and removal](https://github.com/Sh4peshifting/cpa-codex-bps-bridge/blob/HEAD/docs/operations.md).
+- Includes independent device authorization, identity binding and text
+  Responses over an approved BPS WebSocket transport.
+- Tested with mock OAuth and WebSocket services. Live upstream access
+  requires a service-approved client, endpoint and account permissions.
+- Native packages include the plugin library, LICENSE and NOTICE. Verify
+  every archive against `checksums.txt`.
+- See [installation, upgrade and removal](https://github.com/Sh4peshifting/cpa-codex-bps-bridge/blob/HEAD/docs/operations.md).

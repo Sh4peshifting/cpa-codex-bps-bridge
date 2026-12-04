@@ -1,28 +1,38 @@
-# 安装、配置及排障
+# 配置、安装与排障
 
-## 手动安装与升级
+## 安装和更新
 
-1. 确认 CPA 运行的是已验证的动态插件版本，管理 API 的 `X-CPA-SUPPORT-PLUGIN` 应为 `1`。Linux 发布名称不带 `no-plugin`。
-2. 使用源码构建，或在有正式 Release 后校验 SHA-256 并解压。将 ZIP 根目录中的 `cpa-codex-bps-bridge.so` 放入 CPA 的插件目录。Docker 部署需要将配置及插件目录放在 CPA 容器可读的挂载卷上。
-3. 按 [示例](../config.example.yaml) 启用插件，打开同源管理面板的插件菜单。首次加载、替换手装库或运行环境不支持热替换时，按宿主的正常流程重启 CPA。
-4. 手动升级时先保存旧包以便回退，再核对新版本、平台和哈希，替换库并用管理页确认版本。若通过未来的官方商店条目安装，使用宿主的插件管理功能升级。
-5. 要卸载，关闭本插件的 `enabled`。移除手装库及本插件的配置块，或直接使用 CPA 的插件卸载操作。此插件不创建凭据文件，卸载无需清理 Codex 登录数据。
+1. 使用支持动态插件的 CLIProxyAPI v8.1.15。管理 API 的 `X-CPA-SUPPORT-PLUGIN` 应为 `1`。
+2. 将源码构建的库或经 `checksums.txt` 核验的 ZIP 中的库放入宿主插件目录。Linux 用 `.so`，Windows 用 `.dll`，macOS 用 `.dylib`。先备份旧库及配置，按宿主流程加载。Docker 需要让 CPA 持续读取配置、认证和库的挂载卷。
+3. 合并 [配置示例](../config.example.yaml)。打开同源管理面板的 **CPA Codex BPS Bridge** 页面。升级后用管理状态接口核对报告的插件版本。
+4. 卸载前解绑相应 BPS 账号，或在 CPA 停止后清除本插件生成的 `cpa-bps-*.json`。关闭和移除插件库及配置块。宿主的原生 Codex 认证文件可继续用作原生凭据。
 
-## 配置和管理鉴权
+## 专用 CPA 调用 Key
 
-保护后的 API 前缀是 `/v0/management/plugins/cpa-codex-bps-bridge/`。其中 `GET status` 返回当前版本、执行能力及分页设置。`GET accounts` 支持 `page`、`page_size`、文件名搜索 `q` 和 `status`。过大的页码会收敛到最后一页。每页只返回文件名和归一化的原生状态。
+专用 Bearer Key 应随机生成并完整保管，配置文件只保存其 SHA-256 十六进制摘要。请从普通 `access.api-keys` 中排除这个 Key。客户端使用原来的 CPA 地址、路径和 `model`，只替换客户端授权 Key。插件用这个 Key 选择 BPS Provider，并拒绝在 BPS 路径不可用时执行原生 Codex。专用 Key 可查看 `GET /v1/models`，列表中的 BPS 模型使用原名。
 
-管理页依赖 CPA 原有的管理密钥验证。记住登录仅支持面板 v1.29.5 的同源 v2 存储格式，手动输入的密钥只保留在该页内存。插件资源是静态内容。代理不应记录 `Authorization` 请求头，浏览器使用同源请求发送会话 Cookie，禁止跟随管理请求的重定向。使用正向或反向代理时保留 `X-CPA-VERSION` 响应头，以便区分原生管理鉴权失败和访问层拦截。
+为每个实际可用的原模型名建立 `bps-models` 白名单。插件将 `cpa-bps/` 作为内部模型 ID 前缀，留给 BPS Provider 使用。修改普通 Key 或这些专用配置之前先验证租户、允许模型和账号边界。
 
-## 常见问题
+## OAuth 与传输
 
-| 现象 | 处理 |
+- 按服务方授权提供 `bps-client-id`、`bps-audience`、`bps-device-url`、`bps-token-url` 和 `bps-introspection-url`。独立授权的设备码流程遵循 RFC 8628，配置 `bps-device-poll-url`、`bps-device-verification-url` 和 `bps-oauth-redirect-url` 后，可使用开源项目所参考的 BPS JSON 轮询与 PKCE 授权码交换。服务端检测 PKCE 不匹配、上游拒绝和验证码过期。
+- 验证端点需要返回当前有效的 Bearer 凭据的 `active`、`client_id`、`aud`、`sub`、`exp`、`account_id`、`user_id` 和 `workspace_id`。服务方、配置的应用及三个身份字段匹配后进入「已绑定、待启用」。真实生成权限以实际请求为准。
+- `bps-websocket-url` 使用经过批准的 WSS 地址。协议实现按已验证的文本请求与事件子集工作。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。服务若要求它自己批准的客户端配置，需按服务方的集成约定验证。
+- OAuth 和 WSS 优先使用绑定 Codex 文件中显式的 `proxy_url`。没有该字段时使用可选的 `bps-proxy-url`，两者都没有时遵循进程代理环境。可通过 `bps-ca-file` 提供批准的 PEM CA，用于私有证书链。全部请求仍校验证书和服务主机。
+- 本插件通过 CPA 的 `host.auth.save` 保存独立 BPS 记录。CPA 以 `0600` 请求创建新文件。v8.1.15 的回调采用直接文件写入，部署应备份并保持宿主目录访问受限。浏览器 API 返回账号状态、到期时间和一次性授权提示。BPS 没有开启自动刷新，到期后重新授权。
+- 删除原文件后，执行器立即拒绝已有绑定。下一次管理列表读取会尝试把孤立 BPS 记录替换为停用的空凭据，保留宿主可识别的停用记录。管理接口也可以主动解绑。
+
+## 管理面板和诊断
+
+插件只接受 CPA 宿主鉴权后的管理请求。面板 v1.29.5 已记住的登录状态可以在同源复用，手动密钥只留在页面内存。代理应保留 `X-CPA-VERSION` 响应头，同源保护管理页、`/v0/resource/plugins/` 和 `/v0/management/`。Access 跳转由顶层页面重新完成，Fetch 不跟随已携带管理密钥的请求重定向。
+
+| 现象 | 排查 |
 | --- | --- |
-| 面板没有插件菜单 | 确认不是 no-plugin 构建，检查 CPA 版本、库路径、文件名、架构及两个宿主插件开关。检查宿主加载日志。 |
-| libc 版本错误 | 对照平台和 GLIBC 要求。源码在新 Linux 上直接编出的库可能要求较新 GLIBC。使用发布构建脚本生成的库。 |
-| 重新输入密钥 | 确认当前 CPA 实例及管理端口。没有勾选「记住密码」、存储不可读、实例不同或认证失效时需手动输入。 |
-| 管理请求被访问层拦截 | 先恢复 Cloudflare Access 会话，再加载插件。检查面板与 API 路径是否受同一 Access 应用保护。 |
-| 配置保存后仍显示旧分页值 | 核对 `page-size` 是 1 至 100 的整数。v8.1.14 原生配置接口可能先保存 YAML 并返回 200，随后才运行插件校验。插件会保留上一份有效运行时配置。改正 YAML 后再重试，尤其是在重启前。 |
-| 状态显示 BPS 不可用 | 当前版只处理 Codex 诊断，宿主不具备所需的账号选择后执行器扩展。错误详见 [架构](architecture.md)。 |
+| 没有插件菜单 | 核对宿主版本、宿主插件开关、库架构、插件目录和 `X-CPA-SUPPORT-PLUGIN`。 |
+| 列表为空或 BPS 请求 503 | 核对全局 BPS 开关、原模型名是否列入配置、账号是否启用以及凭据是否有效。 |
+| OAuth 403 | 检查服务方是否允许对应客户端和工作区设备码登录，以及账号、用户、工作区和验证端点设置。 |
+| 原生路由仍收到 BPS Key | 确认普通 CPA 的 Key 列表中没有配置该 Key。保持 BPS 模型的内部前缀独占。 |
+| 代理或证书报错 | 查绑定账号的代理和插件备用代理。若使用私有 CA，检查 PEM 路径及服务域名。 |
+| 保存配置后状态未变 | 检查宿主日志中的插件 reconfigure 结果。无效配置会保留上一份有效的运行时配置。 |
 
-真实 Cloudflare Access、BPS OAuth、真实生成和刷新没有执行过验证。不要将 BPS Token、管理密钥或 Access Cookie 填入本插件配置或提交到 Git。
+真实服务和真实 Cloudflare Access 仍需在获得授权后验证。使用模拟或真实环境时均应避免记录请求头、设备码、OAuth Token 和账号认证文件。

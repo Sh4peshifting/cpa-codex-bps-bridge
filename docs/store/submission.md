@@ -8,12 +8,11 @@ Add CPA Codex BPS Bridge to the plugin registry
 
 ## PR 正文
 
-CPA Codex BPS Bridge provides a native CPA management page for read-only Codex
-account diagnostics, including server-side search, status filters and
-pagination. The tested host is CPA v8.1.14 on Linux and Windows (amd64 and
-arm64). BPS conversion
-currently requires an upstream post-selection executor extension and a
-service-authorized independent OAuth integration.
+CPA Codex BPS Bridge provides an independent native BPS Provider for CPA
+v8.1.15. A dedicated caller key selects BPS for supported Codex model names.
+It also includes management diagnostics, separate device OAuth binding and
+text Responses conversion. The upstream interface requires an approved
+OAuth client, endpoint and account permission.
 
 Repository and author metadata use the upstream project. The candidate
 registry entry is in [registry.candidate.json](registry.candidate.json). When
@@ -25,4 +24,4 @@ changing other entries. [Repository](https://github.com/Sh4peshifting/cpa-codex-
 - Actual `vX.Y.Z` tag and published Release URL.
 - The corresponding `cpa-codex-bps-bridge_X.Y.Z_GOOS_GOARCH.zip` assets and `checksums.txt`.
 - The CI run that verifies the asset names, version and checksum, plus a real CPA installation and loading result.
-- Confirm the shipped capabilities and update the candidate description if the BPS execution extension has since landed.
+- Confirm the shipped platform list, supported features and service-side authorization requirements.

@@ -13,7 +13,6 @@ jobs:
   validate:
     name: Test and package / ${{ matrix.system }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.system == 'darwin' }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +22,6 @@ jobs:
           - {system: windows, arch: amd64, runner: windows-latest, browser: false}
           - {system: windows, arch: arm64, runner: windows-11-arm, browser: false}
           - {system: darwin, arch: amd64, runner: macos-15-intel, browser: false}
-          - {system: darwin, arch: arm64, runner: macos-latest, browser: false}
     defaults:
       run:
         shell: bash
@@ -94,7 +92,7 @@ jobs:
           if [[ -n ${CPA_TEST_PANEL:-} ]]; then panel=(--panel "$CPA_TEST_PANEL"); fi
           python scripts/test_platform.py --dir dist --version "$VERSION" --cpa "$CPA_TEST_BINARY" "${panel[@]}"
       - name: Save verified ZIP
-        if: github.ref_type == 'tag' && matrix.system != 'darwin'
+        if: github.ref_type == 'tag'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: verified-release-${{ matrix.system }}-${{ matrix.arch }}
@@ -127,7 +125,7 @@ jobs:
         run: |
           set -euo pipefail
           version=${GITHUB_REF_NAME#v}
-          platforms=(--platform linux/amd64 --platform linux/arm64 --platform windows/amd64 --platform windows/arm64)
+          platforms=(--platform linux/amd64 --platform linux/arm64 --platform darwin/amd64 --platform windows/amd64 --platform windows/arm64)
           python3 scripts/package.py checksums --dir dist/release --version "$version" "${platforms[@]}"
           python3 scripts/package.py verify --dir dist/release --version "$version" "${platforms[@]}"
           gh release create "$GITHUB_REF_NAME" dist/release/* --verify-tag --draft \

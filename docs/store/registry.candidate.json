@@ -4,7 +4,7 @@
     {
       "id": "cpa-codex-bps-bridge",
       "name": "CPA Codex BPS Bridge",
-      "description": "Read-only Codex account diagnostics for CLIProxyAPI. BPS execution is unavailable on the currently tested host.",
+      "description": "Provides an independent BPS provider for CLIProxyAPI, using a dedicated caller key and existing Codex model names for text Responses.",
       "author": "Sh4peshifting",
       "repository": "https://github.com/Sh4peshifting/cpa-codex-bps-bridge",
       "license": "MIT"
