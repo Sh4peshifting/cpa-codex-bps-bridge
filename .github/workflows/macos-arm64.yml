@@ -1,0 +1,33 @@
+name: macOS arm64 native probe
+
+on:
+  push:
+    branches: ['**']
+    paths: ['cmd/**', 'internal/**', 'scripts/**', 'go.*', '.github/workflows/macos-arm64.yml']
+  pull_request:
+    paths: ['cmd/**', 'internal/**', 'scripts/**', 'go.*', '.github/workflows/macos-arm64.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native-host:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          architecture: arm64
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Load the packaged plugin in the native host
+        run: |
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = darwin/arm64
+          python scripts/fetch_test_dependencies.py "$RUNNER_TEMP/cpa"
+          python scripts/test_platform.py --dir dist --version 0.0.1 --cpa "$RUNNER_TEMP/cpa/cli-proxy-api"

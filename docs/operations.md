@@ -1,0 +1,49 @@
+# 配置、安装与排障
+
+## 安装和更新
+
+1. 使用支持动态插件的 CLIProxyAPI v8.1.15。管理 API 的 `X-CPA-SUPPORT-PLUGIN` 应为 `1`。
+2. 将源码构建的库或经 `checksums.txt` 核验的 ZIP 中的库放入宿主插件目录。Linux 用 `.so`，Windows 用 `.dll`，macOS 用 `.dylib`。先备份旧库及配置，按宿主流程加载。Docker 需要让 CPA 持续读取配置、认证和库的挂载卷。
+3. 合并 [配置示例](../config.example.yaml)。打开同源管理面板的 **CPA Codex BPS Bridge** 页面。升级后用管理状态接口核对报告的插件版本。
+4. 卸载前解绑相应 BPS 账号，或在 CPA 停止后清除本插件生成的 `cpa-bps-*.json`。关闭和移除插件库及配置块。宿主的原生 Codex 认证文件可继续用作原生凭据。
+
+## 专用 CPA 调用 Key
+
+专用 Bearer Key 应随机生成并完整保管，配置文件只保存其 SHA-256 十六进制摘要。请从普通 `access.api-keys` 中排除这个 Key。客户端使用原来的 CPA 地址、路径和 `model`，只替换客户端授权 Key。插件用这个 Key 选择 BPS Provider，并拒绝在 BPS 路径不可用时执行原生 Codex。专用 Key 可查看 `GET /v1/models`，列表中的 BPS 模型使用原名。
+
+在账号完成绑定并启用后，可用你获准的模型做一次文本验证。
+
+```sh
+curl --no-buffer "$CPA_BASE/v1/responses" \
+  -H "Authorization: Bearer $CPA_BPS_KEY" \
+  -H "Content-Type: application/json" \
+  --data '{"model":"<原模型名>","input":"只回复 OK","stream":true}'
+```
+
+为每个实际可用的原模型名建立 `bps-models` 白名单。插件将 `cpa-bps/` 作为内部模型 ID 前缀，留给 BPS Provider 使用。修改普通 Key 或这些专用配置之前先验证租户、允许模型和账号边界。
+
+函数调用使用 `tools` 中的 `type: "function"`、`tool_choice: "auto"` 和 `parallel_tool_calls: false`。客户端收到 `function_call` 后，可执行函数并发起下一次请求，在完整历史中带上函数调用和对应 `call_id` 的 `function_call_output`。结果可用字符串或 `input_text` 片段。`tool_choice: "none"` 可停用新调用。托管工具、自定义输入工具、强制选定函数和 `strict: true` 暂不支持。
+
+## OAuth 与传输
+
+- 按服务方授权提供 `bps-client-id`、`bps-audience`、`bps-device-url`、`bps-token-url` 和 `bps-introspection-url`。独立授权的设备码流程遵循 RFC 8628，配置 `bps-device-poll-url`、`bps-device-verification-url` 和 `bps-oauth-redirect-url` 后，可使用开源项目所参考的 BPS JSON 轮询与 PKCE 授权码交换。服务端检测 PKCE 不匹配、上游拒绝和验证码过期。
+- 验证端点需要返回当前有效的 Bearer 凭据的 `active`、`client_id`、`aud`、`sub`、`exp`、`account_id`、`user_id` 和 `workspace_id`。服务方、配置的应用及三个身份字段匹配后进入「已绑定、待启用」。真实生成权限以实际请求为准。
+- `bps-websocket-url` 使用经过批准的 WSS 地址。协议实现覆盖已模拟验证的文本与客户端函数事件。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。服务若要求它自己批准的客户端配置，需按服务方的集成约定验证。
+- OAuth 和 WSS 优先使用绑定 Codex 文件中显式的 `proxy_url`。没有该字段时使用可选的 `bps-proxy-url`，两者都没有时遵循进程代理环境。可通过 `bps-ca-file` 提供批准的 PEM CA，用于私有证书链。全部请求仍校验证书和服务主机。
+- 本插件通过 CPA 的 `host.auth.save` 保存独立 BPS 记录。CPA 以 `0600` 请求创建新文件。v8.1.15 的回调采用直接文件写入，部署应备份并保持宿主目录访问受限。浏览器 API 返回账号状态、到期时间和一次性授权提示。BPS 没有开启自动刷新，到期后重新授权。
+- 删除原文件后，执行器立即拒绝已有绑定。下一次管理列表读取会尝试把孤立 BPS 记录替换为停用的空凭据，保留宿主可识别的停用记录。管理接口也可以主动解绑。
+
+## 管理面板和诊断
+
+插件只接受 CPA 宿主鉴权后的管理请求。面板 v1.29.5 已记住的登录状态可以在同源复用，手动密钥只留在页面内存。代理应保留 `X-CPA-VERSION` 响应头，同源保护管理页、`/v0/resource/plugins/` 和 `/v0/management/`。Access 跳转由顶层页面重新完成，Fetch 不跟随已携带管理密钥的请求重定向。
+
+| 现象 | 排查 |
+| --- | --- |
+| 没有插件菜单 | 核对宿主版本、宿主插件开关、库架构、插件目录和 `X-CPA-SUPPORT-PLUGIN`。 |
+| 列表为空或 BPS 请求 503 | 核对全局 BPS 开关、原模型名是否列入配置、账号是否启用以及凭据是否有效。 |
+| OAuth 403 | 检查服务方是否允许对应客户端和工作区设备码登录，以及账号、用户、工作区和验证端点设置。 |
+| 原生路由仍收到 BPS Key | 确认普通 CPA 的 Key 列表中没有配置该 Key。保持 BPS 模型的内部前缀独占。 |
+| 代理或证书报错 | 查绑定账号的代理和插件备用代理。若使用私有 CA，检查 PEM 路径及服务域名。 |
+| 保存配置后状态未变 | 检查宿主日志中的插件 reconfigure 结果。无效配置会保留上一份有效的运行时配置。 |
+
+真实服务和真实 Cloudflare Access 仍需在获得授权后验证。使用模拟或真实环境时均应避免记录请求头、设备码、OAuth Token 和账号认证文件。

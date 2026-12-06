@@ -1,0 +1,147 @@
+name: CI and release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Test and package / ${{ matrix.system }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: linux, arch: amd64, runner: ubuntu-24.04, browser: true}
+          - {system: linux, arch: arm64, runner: ubuntu-24.04-arm, browser: false}
+          - {system: windows, arch: amd64, runner: windows-latest, browser: false}
+          - {system: windows, arch: arm64, runner: windows-11-arm, browser: false}
+          - {system: darwin, arch: amd64, runner: macos-15-intel, browser: false}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          architecture: ${{ matrix.arch == 'amd64' && 'x64' || 'arm64' }}
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        if: matrix.browser
+        with:
+          node-version: '24.22.3'
+          cache: npm
+      - name: Resolve build version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.0.1
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            version=${GITHUB_REF_NAME#v}
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Prepare checksum-verified native tools
+        env:
+          BROWSER: ${{ matrix.browser }}
+          PLATFORM: ${{ matrix.system }}/${{ matrix.arch }}
+        run: |
+          actual="$(go env GOHOSTOS)/$(go env GOHOSTARCH)"
+          if [[ $actual != "$PLATFORM" ]]; then
+            printf 'Expected Go host %s, found %s\n' "$PLATFORM" "$actual" >&2
+            exit 1
+          fi
+          panel=()
+          if [[ $BROWSER == true ]]; then panel+=(--panel); fi
+          python scripts/fetch_test_dependencies.py "$RUNNER_TEMP/cpa" --compiler "${panel[@]}"
+      - name: Check Go
+        run: |
+          unformatted=$(gofmt -l cmd internal integration)
+          if [[ -n $unformatted ]]; then
+            printf 'Run gofmt on:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+          go mod verify
+          go vet ./...
+          go test ./...
+      - name: Check frontend and install browser
+        if: matrix.browser
+        run: |
+          go test -race ./...
+          npm ci
+          npm run lint
+          npm test
+          npx --no-install playwright install --with-deps chromium
+      - name: Verify packages and load the native plugin
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          panel=()
+          if [[ -n ${CPA_TEST_PANEL:-} ]]; then panel=(--panel "$CPA_TEST_PANEL"); fi
+          python scripts/test_platform.py --dir dist --version "$VERSION" --cpa "$CPA_TEST_BINARY" "${panel[@]}"
+      - name: Check macOS arm64 cross-build
+        if: matrix.system == 'darwin' && matrix.arch == 'amd64'
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: '1'
+          CC: clang
+        run: |
+          go build -mod=readonly -buildmode=c-shared -o "$RUNNER_TEMP/bps-arm64.dylib" ./cmd/bridge
+          test "$(xcrun lipo -archs "$RUNNER_TEMP/bps-arm64.dylib")" = arm64
+      - name: Save verified ZIP
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: verified-release-${{ matrix.system }}-${{ matrix.arch }}
+          path: dist/release/*.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: verified-release-*
+          merge-multiple: true
+          path: dist/release
+      - name: Verify, stage and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          platforms=(--platform linux/amd64 --platform linux/arm64 --platform darwin/amd64 --platform windows/amd64 --platform windows/arm64)
+          python3 scripts/package.py checksums --dir dist/release --version "$version" "${platforms[@]}"
+          python3 scripts/package.py verify --dir dist/release --version "$version" "${platforms[@]}"
+          gh release create "$GITHUB_REF_NAME" dist/release/* --verify-tag --draft \
+            --title "$GITHUB_REF_NAME" --notes-file docs/release-notes.md
+          verification=$(mktemp -d)
+          gh release download "$GITHUB_REF_NAME" --dir "$verification" --pattern '*.zip' --pattern 'checksums.txt'
+          python3 scripts/package.py verify --dir "$verification" --version "$version" "${platforms[@]}"
+          cmp dist/release/checksums.txt "$verification/checksums.txt"
+          gh release edit "$GITHUB_REF_NAME" --draft=false
