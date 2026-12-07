@@ -25,6 +25,35 @@
       </form>
     </section>
 
+    <details id="setup" class="card" hidden>
+      <summary>首次设置 / BPS 配置</summary>
+      <form id="setup-form" method="post" autocomplete="off">
+        <label for="preset">OAuth 预设</label>
+        <select id="preset"></select>
+        <p id="preset-status" class="muted"></p>
+        <div id="setup-fields" class="setup-fields"></div>
+        <label for="setup-models">允许的模型</label>
+        <input id="setup-models" list="preset-models" placeholder="输入服务方批准的原模型名，多个用逗号分隔">
+        <datalist id="preset-models"></datalist>
+        <p id="setup-missing" class="muted"></p>
+        <div class="setup-actions">
+          <button id="generate-key" type="button">生成专用 CPA Key</button>
+          <span id="key-state" class="muted"></span>
+        </div>
+        <div id="key-reveal" class="notice" hidden>
+          <label for="generated-key">专用 CPA Key 只显示一次，请复制保管</label>
+          <input id="generated-key" type="text" autocomplete="off" readonly>
+          <div class="setup-actions">
+            <button id="copy-generated-key" type="button">复制 Key</button>
+            <button id="hide-generated-key" type="button">隐藏 Key</button>
+          </div>
+        </div>
+        <label class="setup-toggle"><input id="setup-enabled" type="checkbox"> 启用 BPS 调用</label>
+        <button class="primary" id="save-setup" type="submit">保存并验证生效</button>
+        <p id="setup-result" role="status" aria-live="polite" hidden></p>
+      </form>
+    </details>
+
     <section id="diagnostics" class="card" aria-labelledby="accounts-title" hidden>
       <header class="section-header">
         <h2 id="accounts-title">Codex 认证文件</h2>
@@ -50,6 +79,7 @@
       <section id="device-flow" class="notice" hidden>
         <h2>BPS 设备码授权</h2>
         <p>在服务方的授权页输入代码 <strong id="device-code"></strong>，完成后回到此页。</p>
+        <p role="status">等待服务方确认设备授权</p>
         <a id="verify-link" target="_blank" rel="noopener noreferrer">打开授权页面</a>
         <button id="cancel-binding" type="button">关闭</button>
       </section>
@@ -71,6 +101,21 @@
           <button id="next" type="button" disabled>下一页</button>
         </div>
       </nav>
+    </section>
+
+    <section id="test-call" class="card" aria-labelledby="test-title" hidden>
+      <h2 id="test-title">测试 BPS 调用</h2>
+      <form id="test-form" method="post" autocomplete="off">
+        <label for="test-model">测试模型</label>
+        <select id="test-model"></select>
+        <label for="test-key">专用 CPA Key</label>
+        <input id="test-key" type="password" autocomplete="off" placeholder="输入已保存的专用 Key">
+        <label for="test-prompt">测试提示词</label>
+        <input id="test-prompt" value="只回复 OK" maxlength="2000" required>
+        <button id="send-test" class="primary" type="submit">发送 SSE 测试</button>
+      </form>
+      <p id="test-result" role="status" aria-live="polite" hidden></p>
+      <pre id="test-output" hidden></pre>
     </section>
   </main>
 </body>

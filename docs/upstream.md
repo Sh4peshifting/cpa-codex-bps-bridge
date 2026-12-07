@@ -9,6 +9,7 @@
 | CLIProxyAPI-Plugins-Store | [2742bb5](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store/tree/2742bb5777a563da66f0653b6c3aaf237fe9b5ec) | MIT。参考 schema v1、资产命名、ZIP、校验和及收录要求。 |
 | bps-local-public | [c66fb41](https://github.com/sunboyzoey/bps-local-public/tree/c66fb41006baf7ede70af69a3e2f81af6a6c246b) | 基线 Unlicense。仓库明确说明 `internal/basispoints` 的完整版权、许可文本及中间修改许可未核实。仅参考公开的接口行为，未复制该组件。 |
 | Codex-Manager | [0dafb64](https://github.com/qxcnm/Codex-Manager/tree/0dafb64bc782281b891e66cb583b7588fa7f903a) | MIT。参考独立凭据、账号校验、实验性 BPS 路由及授权边界，不复制实现。 |
+| golang-jwt/jwt | [v5.4.0](https://github.com/golang-jwt/jwt/tree/v5.4.0) | MIT。用于 RSA 签名及注册声明的 JWT 验证。 |
 
 CPA C ABI 版本为 1。SDK RPC schema 版本为 11，schema 6 起支持无 HTML 转义的管理 JSON 响应。跨版本和跨平台的加载能力分别验证，单看 ABI 数字无法证明兼容。
 

@@ -3,13 +3,13 @@
 ## 安装和更新
 
 1. 使用支持动态插件的 CLIProxyAPI v8.1.15。管理 API 的 `X-CPA-SUPPORT-PLUGIN` 应为 `1`。
-2. 将源码构建的库或经 `checksums.txt` 核验的 ZIP 中的库放入宿主插件目录。Linux 用 `.so`，Windows 用 `.dll`，macOS 用 `.dylib`。先备份旧库及配置，按宿主流程加载。Docker 需要让 CPA 持续读取配置、认证和库的挂载卷。
-3. 合并 [配置示例](../config.example.yaml)。打开同源管理面板的 **CPA Codex BPS Bridge** 页面。升级后用管理状态接口核对报告的插件版本。
+2. 使用支持该插件的商店源安装。手动安装时，将源码构建的库或经 `checksums.txt` 核验的 ZIP 中的库放入宿主插件目录。Linux 用 `.so`，Windows 用 `.dll`，macOS 用 `.dylib`。Docker 需要让 CPA 持续读取配置、认证和库的挂载卷。
+3. 打开同源管理面板的 **CPA Codex BPS Bridge** 页面，完成首次设置。页面通过 CPA 的配置 `PATCH` 保存插件字段并确认运行状态。升级后可用管理状态接口核对插件版本。 [可选的文件配置](../config.example.yaml)
 4. 卸载前解绑相应 BPS 账号，或在 CPA 停止后清除本插件生成的 `cpa-bps-*.json`。关闭和移除插件库及配置块。宿主的原生 Codex 认证文件可继续用作原生凭据。
 
 ## 专用 CPA 调用 Key
 
-专用 Bearer Key 应随机生成并完整保管，配置文件只保存其 SHA-256 十六进制摘要。请从普通 `access.api-keys` 中排除这个 Key。客户端使用原来的 CPA 地址、路径和 `model`，只替换客户端授权 Key。插件用这个 Key 选择 BPS Provider，并拒绝在 BPS 路径不可用时执行原生 Codex。专用 Key 可查看 `GET /v1/models`，列表中的 BPS 模型使用原名。
+从设置页生成专用 Bearer Key 并复制保管。页面在复制或隐藏后清除明文显示，并可在本次页面会话内用它测试。配置文件只保存 SHA-256 十六进制摘要。页面重开后可输入已有 Key。请从普通 `access.api-keys` 中排除这个 Key。客户端使用原来的 CPA 地址、路径和 `model`，只替换客户端授权 Key。专用 Key 可查看 `GET /v1/models`，列表中的 BPS 模型使用原名。
 
 在账号完成绑定并启用后，可用你获准的模型做一次文本验证。
 
@@ -26,8 +26,9 @@ curl --no-buffer "$CPA_BASE/v1/responses" \
 
 ## OAuth 与传输
 
-- 按服务方授权提供 `bps-client-id`、`bps-audience`、`bps-device-url`、`bps-token-url` 和 `bps-introspection-url`。独立授权的设备码流程遵循 RFC 8628，配置 `bps-device-poll-url`、`bps-device-verification-url` 和 `bps-oauth-redirect-url` 后，可使用开源项目所参考的 BPS JSON 轮询与 PKCE 授权码交换。服务端检测 PKCE 不匹配、上游拒绝和验证码过期。
-- 验证端点需要返回当前有效的 Bearer 凭据的 `active`、`client_id`、`aud`、`sub`、`exp`、`account_id`、`user_id` 和 `workspace_id`。服务方、配置的应用及三个身份字段匹配后进入「已绑定、待启用」。真实生成权限以实际请求为准。
+- 内置 `bps-device` 和 `standard-device` 提供协议默认值。当前缺少获准的 OAuth Client ID、Audience、设备码及 Token 交换地址、BPS WebSocket 地址和可用模型。BPS PKCE 路径还需要获准的轮询地址、授权验证页和回调地址。签名 JWT 路径需要预期 Issuer 及可信 JWKS 地址。Introspection 路径需要受信任的验证端点。管理员在页面选择并填入这些参数。
+- JWT 验证使用配置指定的 HTTPS JWKS 中匹配 `kid` 的 RSA 公钥校验 RS256 签名，然后核对 `iss`、`aud`、`exp`、可选 `nbf`、`sub` 和 `client_id` / `azp`。账号、用户、工作区可来自顶层 `account_id`、`user_id`、`workspace_id` 或 `https://api.openai.com/auth` 下的 `chatgpt_account_id`、`chatgpt_user_id`、`workspace_id`。同一身份的两种声明若冲突会拒绝。
+- Introspection 保留已有配置和不透明 Token 支持。端点应返回 `active`、`client_id`、`aud`、`sub`、`exp` 及顶层三个身份字段。配置了预期 Issuer 时，返回的 `iss` 也须一致。验证成功的账号进入「已授权，未启用」。
 - `bps-websocket-url` 使用经过批准的 WSS 地址。协议实现覆盖已模拟验证的文本与客户端函数事件。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。服务若要求它自己批准的客户端配置，需按服务方的集成约定验证。
 - OAuth 和 WSS 优先使用绑定 Codex 文件中显式的 `proxy_url`。没有该字段时使用可选的 `bps-proxy-url`，两者都没有时遵循进程代理环境。可通过 `bps-ca-file` 提供批准的 PEM CA，用于私有证书链。全部请求仍校验证书和服务主机。
 - 本插件通过 CPA 的 `host.auth.save` 保存独立 BPS 记录。CPA 以 `0600` 请求创建新文件。v8.1.15 的回调采用直接文件写入，部署应备份并保持宿主目录访问受限。浏览器 API 返回账号状态、到期时间和一次性授权提示。BPS 没有开启自动刷新，到期后重新授权。

@@ -27,6 +27,11 @@ type settings struct {
 	fallbackProxy  string
 	caFile         string
 	introspect     string
+	verifyMode     string
+	issuer         string
+	jwks           string
+	deviceFlow     string
+	preset         string
 	clientID       string
 	audience       string
 	timeoutSeconds int
@@ -35,10 +40,7 @@ type settings struct {
 func (cfg *settings) hasModel(name string) bool { return slices.Contains(cfg.models, name) }
 
 func (cfg *settings) configured() bool {
-	return cfg.keyHash != "" && len(cfg.models) != 0 && cfg.websocket != "" &&
-		cfg.deviceEndpoint != "" && cfg.tokenEndpoint != "" && cfg.introspect != "" &&
-		cfg.clientID != "" && cfg.audience != "" &&
-		(cfg.devicePoll == "" || (cfg.verifyURL != "" && cfg.redirectURL != ""))
+	return cfg.keyHash != "" && len(cfg.setupMissing()) == 0
 }
 
 func parseSettings(raw []byte) (settings, error) {
@@ -46,6 +48,26 @@ func parseSettings(raw []byte) (settings, error) {
 	var fields map[string]yaml.Node
 	if err := yaml.Unmarshal(raw, &fields); err != nil {
 		return cfg, errors.New("plugin configuration must be a YAML mapping")
+	}
+	if node, ok := fields["bps-preset"]; ok {
+		if node.ShortTag() != "!!str" || node.Decode(&cfg.preset) != nil {
+			return cfg, errors.New("bps-preset must be a preset ID")
+		}
+		if cfg.preset != "" {
+			preset, found := findPreset(cfg.preset)
+			if !found {
+				return cfg, errors.New("bps-preset is unknown")
+			}
+			for key, value := range preset.Fields {
+				if _, exists := fields[key]; !exists {
+					var defaultValue yaml.Node
+					if err := defaultValue.Encode(value); err != nil {
+						return cfg, errors.New("invalid built-in BPS preset")
+					}
+					fields[key] = defaultValue
+				}
+			}
+		}
 	}
 	if size, ok := fields["page-size"]; ok {
 		if size.ShortTag() != "!!int" || size.Decode(&cfg.pageSize) != nil ||
@@ -86,6 +108,10 @@ func parseSettings(raw []byte) (settings, error) {
 		{"bps-device-url", &cfg.deviceEndpoint, "https"},
 		{"bps-token-url", &cfg.tokenEndpoint, "https"},
 		{"bps-introspection-url", &cfg.introspect, "https"},
+		{"bps-oauth-issuer", &cfg.issuer, "https"},
+		{"bps-jwks-url", &cfg.jwks, "https"},
+		{"bps-verification-mode", &cfg.verifyMode, ""},
+		{"bps-device-flow", &cfg.deviceFlow, ""},
 		{"bps-device-poll-url", &cfg.devicePoll, "https"},
 		{"bps-device-verification-url", &cfg.verifyURL, ""},
 		{"bps-oauth-redirect-url", &cfg.redirectURL, "https"},
@@ -109,9 +135,23 @@ func parseSettings(raw []byte) (settings, error) {
 	if cfg.verifyURL != "" && !safeVerificationURL(cfg.verifyURL) {
 		return cfg, errors.New("bps-device-verification-url must be an HTTPS URL")
 	}
-	if (cfg.devicePoll != "" && (cfg.verifyURL == "" || cfg.redirectURL == "")) ||
-		(cfg.devicePoll == "" && cfg.redirectURL != "") {
-		return cfg, errors.New("the BPS device exchange requires the poll, verification and redirect URLs")
+	if cfg.deviceFlow == "" {
+		cfg.deviceFlow = "rfc8628"
+		if cfg.devicePoll != "" {
+			cfg.deviceFlow = "bps-pkce"
+		}
+	}
+	if cfg.deviceFlow != "bps-pkce" && cfg.deviceFlow != "rfc8628" {
+		return cfg, errors.New("bps-device-flow must be bps-pkce or rfc8628")
+	}
+	if cfg.deviceFlow == "rfc8628" && (cfg.devicePoll != "" || cfg.redirectURL != "") {
+		return cfg, errors.New("the separate poll and redirect URLs require bps-pkce")
+	}
+	if cfg.verifyMode == "" {
+		cfg.verifyMode = "introspection"
+	}
+	if cfg.verifyMode != "introspection" && cfg.verifyMode != "jwt" {
+		return cfg, errors.New("bps-verification-mode must be jwt or introspection")
 	}
 	if !validProxy(cfg.fallbackProxy) {
 		return cfg, errors.New("bps-proxy-url must be direct or a supported proxy URL")
@@ -124,7 +164,7 @@ func parseSettings(raw []byte) (settings, error) {
 		cfg.keyHash = hex.EncodeToString(digest)
 	}
 	if cfg.enabled && !cfg.configured() {
-		return cfg, errors.New("BPS activation requires a dedicated key hash, model IDs and service-authorized endpoints/client/audience")
+		return cfg, errors.New("BPS activation requires a dedicated key digest and all OAuth setup fields")
 	}
 	return cfg, nil
 }

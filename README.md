@@ -4,12 +4,14 @@ CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将
 
 ## 配置与使用
 
-1. 使用支持动态插件的 CLIProxyAPI v8.1.15，将插件库放入宿主的插件目录，再合并 [配置示例](config.example.yaml)。
-2. 为 BPS 生成一个独立的高熵 CPA 调用 Key，将其 SHA-256 十六进制摘要填入 `bps-key-sha256`。配置服务方批准的 OAuth 客户端、设备与 Token 端点、身份验证端点、BPS WebSocket 地址和允许使用的原模型名。专用 Key 只用于插件鉴权，务必与普通 CPA Key 分开配置。
-3. 在管理面板的 **CPA Codex BPS Bridge** 菜单中为相应 Codex 账号完成独立 BPS 设备码授权。插件核对账号、用户和工作区，将 BPS 凭据写入单独的宿主认证文件。授权完成后单独启用该账号，再通过插件配置开启 `bps-enabled`。
-4. 客户端继续调用现有 `POST /v1/responses`，请求的 `model` 保持原值，将客户端 Bearer Key 换成专用 BPS Key。BPS 请求在关闭、过期、模型不可用或上游失败时返回错误。
+1. 在支持动态插件的 CLIProxyAPI v8.1.15 中安装插件，然后打开管理面板的 **CPA Codex BPS Bridge** 菜单。首次进入会展开设置。
+2. 选择设备码预设或自定义，填入服务方批准的参数和原模型名。生成并复制专用 CPA Key，点击「保存并验证生效」。CPA 只保存 Key 的 SHA-256 摘要。商店安装后的首次授权和调用可全程在页面完成。
+3. 为对应的 Codex 文件授权并启用。插件验证 JWT 签名或查询受信任的 Introspection 端点，并核对账号、用户和工作区。验证成功后保存独立 BPS 凭据。
+4. 用页面的「测试 BPS 调用」发出 SSE 请求。也可从客户端继续调用 `POST /v1/responses`，使用原模型名和专用 Bearer Key。
 
-当前支持 HTTP Responses 的流式 SSE、非流式 JSON、完整历史、instructions、指定 reasoning effort，以及由客户端执行的单次函数调用和文本结果回传。托管工具、并行工具、图片、结构化输出、客户端 WebSocket 和跨请求引用会明确拒绝。部署需要服务方对客户端、接口和账号用法的许可。真实 BPS 授权和生成需另行验证。 [运维与兼容性](docs/operations.md) · [架构](docs/architecture.md)
+内置预设提供协议模板。服务方批准的客户端、端点、验证信任配置及模型清单需由管理员提供。部署需要服务方许可。真实 BPS 授权和生成需另行验证。 [运维与兼容性](docs/operations.md) · [可选的 YAML 配置示例](config.example.yaml)
+
+当前支持 HTTP Responses 的流式 SSE、非流式 JSON、文本及函数结果的完整历史、instructions、reasoning effort 和单次客户端函数调用。支持请求 `include: ["reasoning.encrypted_content"]`，客户端仅在上游实际返回时收到该字段。托管工具、并行工具、图片、结构化输出、客户端 WebSocket 和跨请求引用会明确拒绝。 [架构](docs/architecture.md)
 
 ## 构建
 

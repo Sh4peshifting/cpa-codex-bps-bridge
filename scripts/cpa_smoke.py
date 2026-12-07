@@ -106,7 +106,7 @@ def mock_codex():
 
 
 @contextlib.contextmanager
-def running_cpa(binary, plugins, panel=None):
+def running_cpa(binary, plugins, panel=None, *, setup_ca=None, version=""):
     with tempfile.TemporaryDirectory(prefix="cpa-bps-host-") as temp, mock_codex() as upstream:
         upstream_url, upstream_key, handled = upstream
         root = Path(temp)
@@ -153,6 +153,17 @@ plugins:
       enabled: true
       page-size: 1
 """, encoding="utf-8")
+        if setup_ca:
+            with config.open("a", encoding="utf-8") as file:
+                file.write(f"""      store:
+        schema-version: 1
+        id: {PLUGIN}
+        version: {json.dumps(version)}
+        release-tag: {json.dumps('v' + version)}
+        repository: https://github.com/Sh4peshifting/{PLUGIN}
+        source-url: https://fixture.example.invalid/registry.json
+      local-option: preserve-me
+""")
         base = f"http://127.0.0.1:{port}"
         env = dict(os.environ)
         for name in ("MANAGEMENT_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "MANAGEMENT_STATIC_PATH",
@@ -160,6 +171,8 @@ plugins:
                      "http_proxy", "https_proxy", "all_proxy"):
             env.pop(name, None)
         env["NO_PROXY"] = "127.0.0.1,localhost"
+        if setup_ca:
+            env["SSL_CERT_FILE"] = str(setup_ca)
         if panel:
             env["MANAGEMENT_STATIC_PATH"] = str(root / "static")
         log_path = root / "cpa.log"
@@ -422,6 +435,14 @@ def main():
         with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch, tls_cert, canceled):
             with running_cpa(args.cpa, args.plugins) as (base, key, app_key, auths, _):
                 verify_bps_oauth(base, key, app_key, origin, frames, mismatch, tls_cert, canceled, auths)
+    if args.browser and args.mock_bps:
+        with tempfile.TemporaryDirectory() as temp, mock_bps(temp, signed=True) as (origin, frames, _, tls_cert, _):
+            with running_cpa(args.cpa, args.plugins, args.panel, setup_ca=tls_cert, version=args.version) as (base, key, app_key, auths, handled):
+                env = {**os.environ, "CPA_TEST_BASE": base, "CPA_TEST_MANAGEMENT_KEY": key, "CPA_TEST_ORDINARY_KEY": app_key,
+                       "CPA_TEST_SETUP_ORIGIN": f"https://{origin}", "CPA_TEST_AUTH_DIR": str(auths)}
+                subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser", "--", "--grep", "first-run setup"],
+                               env=env, check=True)
+                assert handled and len(frames) >= 3
     print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
 
 

@@ -32,15 +32,19 @@ export function managementGet(endpoint, key, query, signal) {
 }
 
 export function managementPost(endpoint, key, body, signal) {
-  return managementRequest(endpoint, key, null, signal, body);
+  return managementRequest(endpoint, key, null, signal, body, 'POST');
 }
 
-async function managementRequest(endpoint, key, query, signal, body) {
+export function managementPatch(endpoint, key, body, signal) {
+  return managementRequest(endpoint, key, null, signal, body, 'PATCH');
+}
+
+async function managementRequest(endpoint, key, query, signal, body, method = 'GET') {
   const url = managementRoot + endpoint + (query ? '?' + query : '');
   const headers = {Authorization: `Bearer ${key}`, Accept: 'application/json'};
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch(url, {
-    method: body ? 'POST' : 'GET',
+    method,
     body: body ? JSON.stringify(body) : undefined,
     headers,
     credentials: 'same-origin',
@@ -65,7 +69,9 @@ async function managementRequest(endpoint, key, query, signal, body) {
   if (!response.ok) {
     const code = result?.error;
     if (typeof code === 'string' && /^(bps_[a-z_]+|codex_identity_[a-z_]+|host_auth_list_unavailable|too_many_pending_authorizations)$/.test(code)) {
-      throw new Error(code);
+      const error = new Error(code);
+      error.detail = typeof result.detail === 'string' ? result.detail : '';
+      throw error;
     }
     if (response.status === 403) throw new Error('key');
     if (response.status === 404) throw new Error('plugin');

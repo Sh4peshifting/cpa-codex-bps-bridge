@@ -139,3 +139,17 @@ th { color: var(--text-secondary); font-weight: 600; }
 .binding-actions button, #cancel-binding { min-height: 32px; padding-inline: 8px; }
 #device-flow { margin: 0 0 12px; }
 #device-flow a { color: var(--primary-color); margin-right: 8px; }
+
+.card + .card { margin-top: 14px; }
+#setup summary { cursor: pointer; font-size: 16px; font-weight: 600; }
+#setup-form, #test-form { display: grid; gap: 8px; margin-top: 14px; }
+#setup-form p, #test-result { margin: 0; }
+.setup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px 14px; }
+.setup-fields input, .setup-fields select { margin-top: 4px; }
+.setup-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#key-reveal .setup-actions { margin-top: 8px; }
+.setup-toggle { display: flex; align-items: center; gap: 8px; }
+.setup-toggle input { width: 16px; min-height: 16px; }
+#save-setup, #send-test { justify-self: start; }
+#test-result { margin-top: 12px; }
+#test-output { padding: 10px 14px; border-radius: var(--radius-md); background: var(--bg-tertiary); white-space: pre-wrap; overflow-wrap: anywhere; }

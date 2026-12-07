@@ -41,7 +41,9 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 				return nil, errors.New("BPS cannot preserve the requested Responses options")
 			}
 		case "include":
-			if !bytes.Equal(value, []byte("[]")) && !bytes.Equal(value, []byte("null")) {
+			var includes []string
+			if json.Unmarshal(value, &includes) != nil || len(includes) > 1 ||
+				len(includes) == 1 && includes[0] != "reasoning.encrypted_content" {
 				return nil, errors.New("BPS does not support additional response fields")
 			}
 		default:

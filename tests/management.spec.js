@@ -1,4 +1,6 @@
 import {expect, test} from '@playwright/test';
+import {createHash} from 'node:crypto';
+import {readdirSync} from 'node:fs';
 
 const base = process.env.CPA_TEST_BASE;
 const key = process.env.CPA_TEST_MANAGEMENT_KEY;
@@ -175,4 +177,118 @@ test('shows a newly configured BPS account and completes a device binding', asyn
   await expect(page.getByText('已授权，未启用', {exact: true})).toBeVisible();
   await page.getByRole('button', {name: '启用', exact: true}).click();
   await expect(page.getByText('已启用', {exact: true})).toBeVisible();
+});
+
+test('first-run setup in installed CPA validates JWT and streams through the real caller route', async ({page, request}) => {
+  const upstream = process.env.CPA_TEST_SETUP_ORIGIN;
+  test.skip(!upstream, 'Requires the signed loopback OAuth and WebSocket services');
+  test.setTimeout(100_000);
+  const admin = {Authorization: `Bearer ${key}`};
+  const configPath = base + management + '/config';
+  const prior = await (await request.get(configPath, {headers: admin})).json();
+  expect(prior.store['source-url']).toBe('https://fixture.example.invalid/registry.json');
+  expect(prior['bps-models']).toBeUndefined();
+  expect((await request.get(base + management + '/setup')).status()).toBe(401);
+  expect((await request.post(base + management + '/setup/key', {data: {}})).status()).toBe(401);
+
+  await login(page);
+  await expect(page.locator('#setup')).toHaveJSProperty('open', true);
+  await page.getByLabel('OAuth 预设').selectOption('bps-device');
+  await expect(page.locator('#setup-missing')).toContainText('签名公钥地址');
+  for (const [name, value] of Object.entries({
+    'bps-client-id': 'client-fixture', 'bps-audience': 'audience-fixture',
+    'bps-device-url': `${upstream}/device`, 'bps-device-poll-url': `${upstream}/poll`,
+    'bps-device-verification-url': `${upstream}/verify`, 'bps-oauth-redirect-url': `${upstream}/callback`,
+    'bps-token-url': `${upstream}/token?unified=true`, 'bps-oauth-issuer': upstream, 'bps-jwks-url': `${upstream}/jwks`,
+    'bps-websocket-url': upstream.replace(/^https:/, 'wss:') + '/responses', 'setup-models': 'fixture',
+  })) await page.locator(`#${name}`).fill(value);
+  await page.getByRole('button', {name: '生成专用 CPA Key'}).click();
+  await expect(page.locator('#generated-key')).toBeVisible();
+  const bpsKey = await page.locator('#generated-key').inputValue();
+  const digest = createHash('sha256').update(bpsKey).digest('hex');
+  await page.getByRole('button', {name: '隐藏 Key'}).click();
+  await expect(page.locator('#generated-key')).toHaveValue('');
+
+  let saves = 0;
+  await page.route(configPath, async (route) => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    const patch = route.request().postDataJSON();
+    expect(patch['bps-key-sha256']).toBe(digest);
+    expect(JSON.stringify(patch).includes(bpsKey)).toBe(false);
+    expect(patch.store).toBeUndefined();
+    if (++saves !== 1) return route.continue();
+    // CPA accepts the write. The actual plugin rejects reconfigure and keeps the old revision.
+    return route.continue({postData: JSON.stringify({...patch, 'bps-websocket-url': 'invalid-reload-fixture'})});
+  });
+  await page.getByRole('button', {name: '保存并验证生效'}).click();
+  await expect(page.locator('#setup-result')).toContainText('配置已保存，但 CPA 未报告新配置生效', {timeout: 15_000});
+  expect((await (await request.get(configPath, {headers: admin})).json())['bps-websocket-url']).toBe('invalid-reload-fixture');
+  await expect(page.getByRole('button', {name: '授权', exact: true})).toHaveCount(0);
+  await page.getByRole('button', {name: '保存并验证生效'}).click();
+  await expect(page.locator('#setup-result')).toContainText('配置已生效', {timeout: 12_000});
+  const saved = await (await request.get(configPath, {headers: admin})).json();
+  expect(saved.store).toEqual(prior.store);
+  expect(saved['local-option']).toBe(prior['local-option']);
+  expect(saved['page-size']).toBe(prior['page-size']);
+  expect(saved['bps-key-sha256']).toBe(digest);
+  expect(JSON.stringify(saved).includes(bpsKey)).toBe(false);
+  const runtime = await (await request.get(base + management + '/setup', {headers: admin})).json();
+  expect(runtime.key_configured).toBe(true);
+  expect(runtime.fields['bps-key-sha256']).toBeUndefined();
+
+  const account = page.getByRole('row').filter({hasText: 'active.json'});
+  const authorize = async () => {
+    await account.getByRole('button', {name: '授权', exact: true}).click();
+    await expect(page.getByRole('link', {name: '打开授权页面'})).toHaveAttribute('href', upstream + '/verify');
+    const opened = page.waitForEvent('popup');
+    await page.getByRole('link', {name: '打开授权页面'}).click();
+    const verification = await opened;
+    await verification.getByLabel('Device code').fill(await page.locator('#device-code').textContent());
+    await verification.getByRole('button', {name: 'Authorize test account'}).click();
+    await expect(verification.getByText('Test account authorized')).toBeVisible();
+    await verification.close();
+  };
+  for (const result of ['BPS 凭据验证失败', 'BPS 凭据验证失败', 'BPS 凭据已过期', '与选定的 Codex 文件不匹配']) {
+    await authorize();
+    await expect(page.locator('#message')).toContainText(result, {timeout: 10_000});
+    await expect(account.getByText('未授权', {exact: true})).toBeVisible();
+    expect(readdirSync(process.env.CPA_TEST_AUTH_DIR).some((name) => name.startsWith('cpa-bps-'))).toBe(false);
+  }
+  await authorize();
+  await expect(account.getByText('已授权，未启用', {exact: true})).toBeVisible({timeout: 10_000});
+  await account.getByRole('button', {name: '启用', exact: true}).click();
+  await expect(account.getByText('已启用', {exact: true})).toBeVisible({timeout: 10_000});
+
+  const ordinaryKey = process.env.CPA_TEST_ORDINARY_KEY;
+  const native = await request.post(base + '/v1/responses', {headers: {Authorization: `Bearer ${ordinaryKey}`},
+    data: {model: 'fixture', input: 'ordinary fixture', stream: true}});
+  expect(native.ok()).toBe(true);
+  expect(await native.text()).toContain('native-stream-fixture');
+
+  let testRequests = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url() === base + '/v1/responses') testRequests++;
+  });
+  await page.getByLabel('专用 CPA Key', {exact: true}).fill(ordinaryKey);
+  await page.getByRole('button', {name: '发送 SSE 测试'}).click();
+  await expect(page.locator('#test-result')).toContainText('专用 Key 或 BPS 模型不可用');
+  expect(testRequests).toBe(0);
+  await page.getByRole('button', {name: '发送 SSE 测试'}).click();
+  await expect(page.locator('#test-output')).toHaveText('bps-stream-fixture');
+  await expect(page.locator('#test-result')).toHaveText('测试完成。');
+  expect(testRequests).toBe(1);
+
+  await login(page);
+  await expect(page.locator('#generated-key')).toHaveValue('');
+  await page.getByLabel('专用 CPA Key', {exact: true}).fill(bpsKey);
+  await page.getByRole('button', {name: '发送 SSE 测试'}).click();
+  await expect(page.locator('#test-result')).toHaveText('测试完成。');
+  const reasoning = await request.post(base + '/v1/responses', {headers: {Authorization: `Bearer ${bpsKey}`},
+    data: {model: 'fixture', input: 'reasoning fixture', stream: false, reasoning: {effort: 'high'}, include: ['reasoning.encrypted_content']}});
+  expect(reasoning.ok()).toBe(true);
+  expect((await reasoning.json()).output[0]).toEqual({type: 'reasoning', id: 'rs_fixture', summary: [], encrypted_content: 'opaque-fixture'});
+  await page.getByLabel('专用 CPA Key', {exact: true}).fill(bpsKey);
+  await page.getByLabel('测试提示词').fill('failure fixture');
+  await page.getByRole('button', {name: '发送 SSE 测试'}).click();
+  await expect(page.locator('#test-result')).toContainText('测试失败。');
 });

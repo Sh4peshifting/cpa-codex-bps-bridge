@@ -1,0 +1,22 @@
+[
+  {
+    "id": "bps-device",
+    "label": "BPS 设备码 / PKCE（需要服务方参数）",
+    "authorized": false,
+    "fields": {
+      "bps-device-flow": "bps-pkce",
+      "bps-verification-mode": "jwt",
+      "bps-models": []
+    }
+  },
+  {
+    "id": "standard-device",
+    "label": "RFC 8628 设备码（需要服务方参数）",
+    "authorized": false,
+    "fields": {
+      "bps-device-flow": "rfc8628",
+      "bps-verification-mode": "introspection",
+      "bps-models": []
+    }
+  }
+]

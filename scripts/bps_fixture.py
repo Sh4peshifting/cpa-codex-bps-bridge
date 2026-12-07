@@ -20,6 +20,10 @@ CLIENT_ID = "client-fixture"
 AUDIENCE = "audience-fixture"
 
 
+def base64url(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+
+
 def codex_id_token():
     claims = {"https://api.openai.com/auth": {"chatgpt_account_id": IDENTITY["account_id"],
               "chatgpt_user_id": IDENTITY["user_id"], "workspace_id": IDENTITY["workspace_id"]}}
@@ -49,7 +53,7 @@ def send_frame(writer, value):
 
 
 @contextlib.contextmanager
-def mock_bps(directory):
+def mock_bps(directory, *, signed=False):
     directory = Path(directory)
     tls_cert = directory / "bps-test.crt"
     tls_key = directory / "bps-test.key"
@@ -69,9 +73,36 @@ def mock_bps(directory):
     requests = []
     mismatch = threading.Event()
     canceled = threading.Event()
+    approved = threading.Event()
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     grant = secrets.token_urlsafe(24)
+    accepted_tokens = {token} if not signed else set()
+    failures = iter(("signature", "audience", "expired", "account"))
+    if signed:
+        other_key = directory / "untrusted-test.key"
+        subprocess.run(["openssl", "genrsa", "-out", str(other_key), "2048"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raw_modulus = subprocess.check_output(["openssl", "rsa", "-in", str(tls_key), "-noout", "-modulus"])
+        modulus = base64url(bytes.fromhex(raw_modulus.decode().strip().split("=")[1]))
+
+    def access_token(issuer):
+        if not signed:
+            return token
+        fault = next(failures, "")
+        auth = {"chatgpt_account_id": IDENTITY["account_id"], "chatgpt_user_id": IDENTITY["user_id"],
+                "workspace_id": "wrong-workspace" if fault == "account" else IDENTITY["workspace_id"]}
+        claims = {"iss": issuer, "client_id": CLIENT_ID, "sub": IDENTITY["user_id"],
+                  "aud": ["wrong-audience" if fault == "audience" else AUDIENCE],
+                  "exp": int(time.time()) + (-60 if fault == "expired" else 180), "https://api.openai.com/auth": auth}
+        header = {"alg": "RS256", "kid": "test-signing-key"}
+        data = ".".join(base64url(json.dumps(part).encode()) for part in (header, claims))
+        signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign",
+                                             str(other_key if fault == "signature" else tls_key)], input=data.encode())
+        jwt = f"{data}.{base64url(signature)}"
+        if not fault:
+            accepted_tokens.add(jwt)
+        return jwt
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -81,14 +112,23 @@ def mock_bps(directory):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            if signed and self.path == "/verify":
+                assert parse_qs(body) == {"code": ["TEST-CODE"]}
+                approved.set()
+                self.send_html("<p>Test account authorized</p>")
+                return
             if self.path in ("/device", "/poll"):
                 fields = json.loads(body)
                 assert fields["client_id"] == CLIENT_ID
                 if self.path == "/device":
                     assert fields == {"client_id": CLIENT_ID}
+                    approved.clear()
                     obj = {"device_auth_id": device_code, "user_code": "TEST-CODE", "interval": "1"}
                 else:
                     assert fields == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
+                    if signed and not approved.is_set():
+                        self.send_json({"error": "deviceauth_authorization_pending"}, 403)
+                        return
                     obj = {"authorization_code": grant, "code_verifier": verifier, "code_challenge": challenge}
                 self.send_json(obj)
                 return
@@ -98,7 +138,8 @@ def mock_bps(directory):
                 assert form == {"grant_type": ["authorization_code"], "code": [grant],
                                 "client_id": [CLIENT_ID], "code_verifier": [verifier],
                                 "redirect_uri": [f"https://127.0.0.1:{self.server.server_port}/callback"]}
-                obj = {"access_token": token, "token_type": "Bearer", "expires_in": 60}
+                issuer = f"https://127.0.0.1:{self.server.server_port}"
+                obj = {"access_token": access_token(issuer), "token_type": "Bearer", "expires_in": 60}
             elif self.path == "/introspect":
                 assert form == {"client_id": [CLIENT_ID], "token": [token]}
                 identity = {**IDENTITY, "workspace_id": "other"} if mismatch.is_set() else IDENTITY
@@ -109,16 +150,33 @@ def mock_bps(directory):
                 return
             self.send_json(obj)
 
-        def send_json(self, obj):
-            data = json.dumps(obj).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+        def send_json(self, obj, status=200):
+            self.send_payload(json.dumps(obj).encode(), "application/json", status)
+
+        def send_html(self, html):
+            self.send_payload(f"<!doctype html><title>BPS Test Authorization</title>{html}".encode(), "text/html", 200)
+
+        def send_payload(self, data, content_type, status):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self):
-            assert self.path == "/responses" and self.headers["Authorization"] == f"Bearer {token}"
+            if signed and self.path == "/verify":
+                self.send_html('<form method="post"><label>Device code <input name="code"></label>'
+                               '<button>Authorize test account</button></form>')
+                return
+            if signed and self.path == "/jwks":
+                assert not self.headers.get("Authorization")
+                self.send_json({"keys": [{"kid": "test-signing-key", "kty": "RSA", "use": "sig", "alg": "RS256",
+                                          "n": modulus, "e": "AQAB"}]})
+                return
+            if self.path != "/responses":
+                self.send_error(404)
+                return
+            assert any(self.headers.get("Authorization") == f"Bearer {value}" for value in accepted_tokens)
             assert self.headers["Chatgpt-Account-Id"] == IDENTITY["account_id"]
             assert self.headers["Sec-WebSocket-Protocol"] == "responses"
             assert not self.headers.get("Cookie") and not self.headers.get("Origin")
@@ -148,6 +206,15 @@ def mock_bps(directory):
             response = {"id": "resp_bps_fixture", "object": "response", "model": "fixture",
                         "status": "completed", "output": [{"type": "message", "role": "assistant",
                         "content": [{"type": "output_text", "text": "bps-stream-fixture"}]}]}
+            if prompt == "reasoning fixture":
+                assert "include" not in frame
+                reasoning = {"type": "reasoning", "id": "rs_fixture", "summary": [], "encrypted_content": "opaque-fixture"}
+                response["output"].insert(0, reasoning)
+                send_frame(self.wfile, {"type": "response.output_item.done", "output_index": 0, "item": reasoning})
+            if prompt == "failure fixture":
+                send_frame(self.wfile, {"type": "response.failed", "status": 502})
+                self.close_connection = True
+                return
             if prompt in ("function fixture", "invalid function fixture"):
                 catalog = frame["input"][0]["content"][0]["text"]
                 assert '"name":"lookup"' in catalog and "tools" not in frame

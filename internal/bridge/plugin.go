@@ -146,6 +146,9 @@ func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 		Resources: resources,
 		Routes: []pluginapi.ManagementRoute{
 			{Method: http.MethodGet, Path: management + "/status"},
+			{Method: http.MethodGet, Path: management + "/setup"},
+			{Method: http.MethodPost, Path: management + "/setup/key"},
+			{Method: http.MethodPost, Path: management + "/setup/validate"},
 			{Method: http.MethodGet, Path: management + "/accounts"},
 			{Method: http.MethodPost, Path: management + "/bps/start"},
 			{Method: http.MethodPost, Path: management + "/bps/poll"},
