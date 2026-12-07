@@ -8,7 +8,11 @@ Codex model names are accepted for HTTP Responses requests.
   and client function calls with text results over an approved BPS WebSocket transport.
 - Tested with mock OAuth and WebSocket services. Live upstream access
   requires a service-approved client, endpoint and account permissions.
-- This release adds a native package for Apple Silicon (macOS arm64).
+- Adds guided first-run setup in the CPA management panel, including
+  device-flow presets, a dedicated CPA key, and configuration verification.
+- Verifies BPS JWT signatures with trusted JWKS and supports token
+  introspection. Authorization checks the account, user, and workspace.
+- Device-flow presets require service-approved OAuth and BPS configuration.
 - Native packages cover Linux, Windows, and macOS on amd64 and arm64.
   Each archive includes the plugin library, LICENSE and NOTICE. Verify
   every archive against `checksums.txt`.
