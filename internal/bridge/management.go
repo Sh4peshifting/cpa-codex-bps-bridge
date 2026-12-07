@@ -35,6 +35,7 @@ type accountPage struct {
 	Total      int       `json:"total"`
 	Pages      int       `json:"pages"`
 	Configured bool      `json:"bps_configured"`
+	OAuthReady bool      `json:"bps_oauth_ready"`
 }
 
 type pageQuery struct {
@@ -74,7 +75,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		return managementJSON(http.StatusOK, map[string]any{
 			"version": p.version, "tested_host": testedHost,
 			"bps_available": cfg.enabled, "bps_status": status,
-			"bps_configured": cfg.configured(), "page_size": cfg.pageSize, "setup_revision": cfg.setupRevision(),
+			"bps_configured": cfg.configured(), "bps_oauth_ready": cfg.oauthReady(), "page_size": cfg.pageSize,
+			"setup_revision": cfg.setupRevision(),
 		})
 	case management + "/accounts":
 		cfg := p.settings.Load()
@@ -88,7 +90,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		}
 		page := paginate(entries, query)
 		page.Configured = cfg.configured()
-		if page.Configured {
+		page.OAuthReady = cfg.oauthReady()
+		if page.OAuthReady {
 			p.clearOrphanedBindings(entries)
 			p.populateBPS(cfg, entries, &page)
 		} else {
@@ -220,8 +223,10 @@ func (p *Plugin) populateBPS(cfg *settings, entries []pluginapi.HostAuthFileEntr
 		}
 		info.Expires = &cred.Expires
 		switch {
-		case !cred.Expires.After(time.Now()) || !cred.matchesSettings(cfg):
+		case !cred.Expires.After(time.Now()) || !cred.matchesOAuth(cfg):
 			info.State = "expired"
+		case cred.Endpoint != "" && cfg.websocket != "" && cred.Endpoint != cfg.websocket:
+			info.State = "upstream_changed"
 		case cred.Disabled:
 			info.State = "disabled"
 		default:

@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	"gopkg.in/yaml.v3"
 )
 
 //go:embed presets.json
@@ -19,6 +20,7 @@ type oauthPreset struct {
 	ID         string         `json:"id"`
 	Label      string         `json:"label"`
 	Authorized bool           `json:"authorized"`
+	Default    bool           `json:"default,omitempty"`
 	Fields     map[string]any `json:"fields"`
 }
 
@@ -37,6 +39,44 @@ func findPreset(id string) (oauthPreset, bool) {
 	return oauthPreset{}, false
 }
 
+func (preset oauthPreset) defaults() (settings, error) {
+	fields := make(map[string]any, len(preset.Fields)+1)
+	for key, value := range preset.Fields {
+		fields[key] = value
+	}
+	fields["bps-preset"] = "" // Inspect this preset without inheriting another default.
+	data, _ := json.Marshal(fields)
+	return parseSettings(data)
+}
+
+func defaultPresetID() string {
+	id := ""
+	for _, preset := range availablePresets() {
+		if !preset.Default || !preset.Authorized {
+			continue
+		}
+		cfg, err := preset.defaults()
+		if err == nil && cfg.oauthReady() && cfg.verifyMode == "jwt" && cfg.deviceFlow == "bps-pkce" {
+			if id != "" {
+				return "" // An ambiguous default requires explicit selection.
+			}
+			id = preset.ID
+		}
+	}
+	return id
+}
+
+func hasOAuthOverrides(fields map[string]yaml.Node) bool {
+	for _, key := range []string{"bps-device-flow", "bps-verification-mode", "bps-device-url", "bps-device-poll-url",
+		"bps-device-verification-url", "bps-oauth-redirect-url", "bps-token-url", "bps-oauth-issuer", "bps-jwks-url",
+		"bps-jwt-workspace-claim", "bps-introspection-url", "bps-client-id", "bps-audience"} {
+		if _, present := fields[key]; present {
+			return true
+		}
+	}
+	return false
+}
+
 func (cfg *settings) setupValues() map[string]any {
 	models := cfg.models
 	if models == nil {
@@ -49,14 +89,15 @@ func (cfg *settings) setupValues() map[string]any {
 		"bps-oauth-redirect-url": cfg.redirectURL, "bps-token-url": cfg.tokenEndpoint, "bps-websocket-url": cfg.websocket,
 		"bps-oauth-issuer": cfg.issuer, "bps-jwks-url": cfg.jwks, "bps-introspection-url": cfg.introspect,
 		"bps-client-id": cfg.clientID, "bps-audience": cfg.audience,
+		"bps-jwt-workspace-claim": cfg.workspaceClaim,
 	}
 }
 
-func (cfg *settings) setupMissing() []string {
+func (cfg *settings) oauthMissing() []string {
 	missing := []string{}
 	for _, field := range []struct{ key, value string }{
 		{"bps-client-id", cfg.clientID}, {"bps-audience", cfg.audience},
-		{"bps-device-url", cfg.deviceEndpoint}, {"bps-token-url", cfg.tokenEndpoint}, {"bps-websocket-url", cfg.websocket},
+		{"bps-device-url", cfg.deviceEndpoint}, {"bps-token-url", cfg.tokenEndpoint},
 	} {
 		if field.value == "" {
 			missing = append(missing, field.key)
@@ -83,8 +124,19 @@ func (cfg *settings) setupMissing() []string {
 	} else if cfg.introspect == "" {
 		missing = append(missing, "bps-introspection-url")
 	}
+	return missing
+}
+
+func (cfg *settings) forwardingMissing() []string {
+	missing := []string{}
+	if cfg.keyHash == "" {
+		missing = append(missing, "bps-key-sha256")
+	}
 	if len(cfg.models) == 0 {
 		missing = append(missing, "bps-models")
+	}
+	if cfg.websocket == "" {
+		missing = append(missing, "bps-websocket-url")
 	}
 	return missing
 }
@@ -106,13 +158,13 @@ func (p *Plugin) setup() pluginapi.ManagementResponse {
 	}
 	entries := []presetInfo{}
 	for _, preset := range availablePresets() {
-		data, _ := json.Marshal(preset.Fields)
-		defaults, err := parseSettings(data)
-		missing := defaults.setupMissing()
+		defaults, err := preset.defaults()
+		missing := defaults.oauthMissing()
 		entries = append(entries, presetInfo{preset, preset.Authorized && err == nil && len(missing) == 0, missing})
 	}
-	return managementJSON(200, map[string]any{"presets": entries, "fields": cfg.setupValues(),
-		"missing": cfg.setupMissing(), "key_configured": cfg.keyHash != "", "revision": cfg.setupRevision()})
+	return managementJSON(200, map[string]any{"presets": entries, "fields": cfg.setupValues(), "default_preset": defaultPresetID(),
+		"missing": cfg.oauthMissing(), "forwarding_missing": cfg.forwardingMissing(),
+		"key_configured": cfg.keyHash != "", "revision": cfg.setupRevision()})
 }
 
 func generateSetupKey() pluginapi.ManagementResponse {
@@ -141,8 +193,15 @@ func (p *Plugin) validateSetup(raw []byte) pluginapi.ManagementResponse {
 		}
 	}
 	// A changed preset uses its own defaults for any fields the caller omitted.
-	if _, choosingPreset := patch["bps-preset"]; choosingPreset {
-		values = make(map[string]any)
+	if newPreset, choosingPreset := patch["bps-preset"]; choosingPreset {
+		var id string
+		if json.Unmarshal(newPreset, &id) != nil {
+			return managementError(400, "bps_setup_invalid")
+		}
+		if id != active.preset {
+			values = map[string]any{"bps-enabled": active.enabled, "bps-models": values["bps-models"],
+				"bps-websocket-url": active.websocket}
+		}
 	}
 	values["bps-key-sha256"] = active.keyHash
 	for key, value := range patch {
@@ -161,9 +220,9 @@ func (p *Plugin) validateSetup(raw []byte) pluginapi.ManagementResponse {
 	if err != nil {
 		return managementJSON(http.StatusBadRequest, map[string]string{"error": "bps_setup_invalid", "detail": err.Error()})
 	}
-	missing := cfg.setupMissing()
-	if cfg.keyHash == "" {
-		missing = append(missing, "bps-key-sha256")
+	missing := cfg.oauthMissing()
+	if enabled {
+		missing = append(missing, cfg.forwardingMissing()...)
 	}
 	if len(missing) != 0 {
 		return managementJSON(http.StatusOK, map[string]any{"missing": missing})

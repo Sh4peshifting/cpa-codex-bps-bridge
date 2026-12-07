@@ -30,11 +30,12 @@ type loginState struct {
 }
 
 type deviceReply struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURI string `json:"verification_uri"`
-	ExpiresIn       int    `json:"expires_in"`
-	Interval        int    `json:"interval"`
+	DeviceCode      string    `json:"device_code"`
+	UserCode        string    `json:"user_code"`
+	VerificationURI string    `json:"verification_uri"`
+	ExpiresIn       int       `json:"expires_in"`
+	Interval        int       `json:"interval"`
+	Error           oauthCode `json:"error"`
 }
 
 type tokenReply struct {
@@ -226,10 +227,18 @@ func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 			return managementError(404, "bps_binding_missing")
 		}
 		if *input.Enabled {
+			if !cfg.configured() {
+				return managementError(409, "bps_forwarding_not_configured")
+			}
 			id, proxy, err := p.codexIdentity(input.AuthIndex)
-			if err != nil || id != cred.Identity || !cred.matchesSettings(cfg) || !cred.Expires.After(time.Now()) {
+			if err != nil || id != cred.Identity || !cred.matchesOAuth(cfg) || !cred.Expires.After(time.Now()) {
 				return managementError(409, "bps_reauthorization_required")
 			}
+			if cred.Endpoint != "" && cred.Endpoint != cfg.websocket {
+				return managementError(409, "bps_upstream_changed")
+			}
+			// The first explicit enable seals a previously unset forwarding target.
+			cred.Endpoint = cfg.websocket
 			cred.ProxyURL = proxy
 		}
 		cred.Disabled = !*input.Enabled
@@ -243,7 +252,7 @@ func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 }
 
 func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.ManagementResponse {
-	if !cfg.configured() {
+	if !cfg.oauthReady() {
 		return managementError(409, "bps_oauth_not_configured")
 	}
 	identity, proxy, err := p.codexIdentity(index)
@@ -267,6 +276,12 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 	defer cancel()
 	defer client.CloseIdleConnections()
 	resp, status, err := cfg.requestDeviceCode(ctx, client)
+	if status == http.StatusTooManyRequests {
+		return managementError(429, "bps_device_rate_limited")
+	}
+	if resp.Error == "deviceauth_disabled" {
+		return managementError(403, "bps_device_authorization_disabled")
+	}
 	if err != nil || status != 200 || resp.DeviceCode == "" || resp.UserCode == "" ||
 		!cfg.approvedVerificationURL(resp.VerificationURI) || resp.ExpiresIn < 1 || resp.ExpiresIn > 1800 ||
 		resp.Interval < 0 || resp.Interval > 300 || len(resp.UserCode) > 128 || len(resp.DeviceCode) > 4096 {
@@ -307,8 +322,13 @@ func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client)
 	prompt, status, err := jsonRequest[struct {
 		ID       string          `json:"device_auth_id"`
 		Code     string          `json:"user_code"`
+		AltCode  string          `json:"usercode"`
 		Interval json.RawMessage `json:"interval"`
+		Error    oauthCode       `json:"error"`
 	}](ctx, client, cfg.deviceEndpoint, map[string]string{"client_id": cfg.clientID})
+	if prompt.Code == "" {
+		prompt.Code = prompt.AltCode
+	}
 	interval := 5
 	if len(prompt.Interval) != 0 && string(prompt.Interval) != "null" {
 		seconds, parseErr := strconv.Atoi(strings.Trim(string(prompt.Interval), `"`))
@@ -318,17 +338,17 @@ func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client)
 		interval = seconds
 	}
 	return deviceReply{DeviceCode: prompt.ID, UserCode: prompt.Code, VerificationURI: cfg.verifyURL,
-		ExpiresIn: 900, Interval: interval}, status, err
+		ExpiresIn: 900, Interval: interval, Error: prompt.Error}, status, err
 }
 
 func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.ManagementResponse {
 	state := p.logins[handle]
-	if state == nil || state.index != index || state.cfg != cfg || !state.expires.After(time.Now()) {
+	if state == nil || state.index != index || !state.cfg.sameOAuth(cfg) || !state.expires.After(time.Now()) {
 		return managementError(404, "bps_device_session_expired")
 	}
 	now := time.Now()
 	if now.Before(state.nextPoll) {
-		return managementJSON(200, map[string]string{"status": "pending"})
+		return pollPending(state, now)
 	}
 	state.nextPoll = now.Add(state.interval)
 	expected, proxy, err := p.codexIdentity(index)
@@ -344,15 +364,19 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 	defer cancel()
 	defer client.CloseIdleConnections()
 	token, status, err := cfg.exchangeDeviceCode(ctx, client, state)
+	if status == http.StatusTooManyRequests || token.Error == "slow_down" {
+		state.interval = min(state.interval+5*time.Second, 300*time.Second)
+		now = time.Now()
+		state.nextPoll = now.Add(state.interval)
+		return pollPending(state, now)
+	}
 	if err != nil {
 		return managementError(502, "bps_token_request_failed")
 	}
-	if token.Error == "authorization_pending" || token.Error == "deviceauth_authorization_pending" || token.Error == "slow_down" {
-		if token.Error == "slow_down" {
-			state.interval += 5 * time.Second
-			state.nextPoll = now.Add(state.interval)
-		}
-		return managementJSON(200, map[string]string{"status": "pending"})
+	if token.Error == "authorization_pending" || token.Error == "deviceauth_authorization_pending" {
+		now = time.Now()
+		state.nextPoll = now.Add(state.interval)
+		return pollPending(state, now)
 	}
 	delete(p.logins, handle)
 	if status != 200 || token.Error != "" {
@@ -375,17 +399,22 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 	if !expiry.After(time.Now()) {
 		return managementError(403, errTokenExpired.Error())
 	}
-	if p.settings.Load().setupRevision() != cfg.setupRevision() {
+	if !cfg.sameOAuth(p.settings.Load()) {
 		return managementError(409, "bps_device_session_expired")
 	}
 	cred := credential{Type: provider, BoundIndex: index, Identity: expected, Token: token.Token,
 		ClientID: cfg.clientID, Audience: cfg.audience, Introspection: cfg.introspect, Issuer: cfg.issuer,
-		JWKS: cfg.jwks, VerifyMode: cfg.verifyMode, Endpoint: cfg.websocket,
+		JWKS: cfg.jwks, VerifyMode: cfg.verifyMode, WorkspaceClaim: cfg.workspaceClaim, Endpoint: state.cfg.websocket,
 		Expires: expiry, ProxyURL: currentProxy, Disabled: true}
 	if p.writeCredential(cred) != nil {
 		return managementError(503, "bps_credential_save_failed")
 	}
 	return managementJSON(200, map[string]any{"status": "bound", "expires_at": expiry, "enabled": false})
+}
+
+func pollPending(state *loginState, now time.Time) pluginapi.ManagementResponse {
+	remaining := state.nextPoll.Sub(now)
+	return managementJSON(200, map[string]any{"status": "pending", "interval": max(1, int((remaining+time.Second-1)/time.Second))})
 }
 
 func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client, state *loginState) (tokenReply, int, error) {
@@ -403,7 +432,7 @@ func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client
 	}](ctx, client, cfg.devicePoll, map[string]string{
 		"client_id": cfg.clientID, "device_auth_id": state.deviceCode, "user_code": state.userCode,
 	})
-	if status != http.StatusOK || err != nil {
+	if status != http.StatusOK || err != nil || grant.Error != "" {
 		return tokenReply{Error: grant.Error}, status, err
 	}
 	if grant.Code == "" || len(grant.Code) > 4096 || !validPKCE(grant.Verifier, grant.Challenge) {

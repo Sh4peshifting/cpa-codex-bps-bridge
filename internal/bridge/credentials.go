@@ -25,20 +25,21 @@ func (id accountIdentity) complete() bool {
 }
 
 type credential struct {
-	Type          string          `json:"type"`
-	BoundIndex    string          `json:"codex_auth_index"`
-	Identity      accountIdentity `json:"identity"`
-	Token         string          `json:"access_token"`
-	ClientID      string          `json:"client_id"`
-	Audience      string          `json:"audience"`
-	Introspection string          `json:"introspection_endpoint"`
-	Issuer        string          `json:"issuer,omitempty"`
-	JWKS          string          `json:"jwks_url,omitempty"`
-	VerifyMode    string          `json:"verification_mode,omitempty"`
-	Endpoint      string          `json:"websocket_endpoint"`
-	Expires       time.Time       `json:"expires_at"`
-	ProxyURL      string          `json:"proxy_url,omitempty"`
-	Disabled      bool            `json:"disabled"`
+	Type           string          `json:"type"`
+	BoundIndex     string          `json:"codex_auth_index"`
+	Identity       accountIdentity `json:"identity"`
+	Token          string          `json:"access_token"`
+	ClientID       string          `json:"client_id"`
+	Audience       string          `json:"audience"`
+	Introspection  string          `json:"introspection_endpoint"`
+	Issuer         string          `json:"issuer,omitempty"`
+	JWKS           string          `json:"jwks_url,omitempty"`
+	VerifyMode     string          `json:"verification_mode,omitempty"`
+	WorkspaceClaim string          `json:"workspace_claim,omitempty"`
+	Endpoint       string          `json:"websocket_endpoint"`
+	Expires        time.Time       `json:"expires_at"`
+	ProxyURL       string          `json:"proxy_url,omitempty"`
+	Disabled       bool            `json:"disabled"`
 }
 
 func parseCredential(raw []byte) (credential, bool) {
@@ -48,13 +49,18 @@ func parseCredential(raw []byte) (credential, bool) {
 		cred.Identity.complete() && cred.Token != "" && !cred.Expires.IsZero()
 }
 
-func (cred credential) matchesSettings(cfg *settings) bool {
+func (cred credential) matchesOAuth(cfg *settings) bool {
 	if cred.VerifyMode == "" {
 		cred.VerifyMode = "introspection"
 	}
-	return cfg.configured() && cred.ClientID == cfg.clientID && cred.Audience == cfg.audience &&
-		cred.VerifyMode == cfg.verifyMode && cred.Issuer == cfg.issuer && cred.Endpoint == cfg.websocket &&
-		(cred.VerifyMode == "jwt" && cred.JWKS == cfg.jwks || cred.VerifyMode == "introspection" && cred.Introspection == cfg.introspect)
+	return cfg.oauthReady() && cred.ClientID == cfg.clientID && cred.Audience == cfg.audience &&
+		cred.VerifyMode == cfg.verifyMode && cred.Issuer == cfg.issuer &&
+		(cred.VerifyMode == "jwt" && cred.JWKS == cfg.jwks && cred.WorkspaceClaim == cfg.workspaceClaim ||
+			cred.VerifyMode == "introspection" && cred.Introspection == cfg.introspect)
+}
+
+func (cred credential) matchesSettings(cfg *settings) bool {
+	return cfg.configured() && cred.matchesOAuth(cfg) && cred.Endpoint == cfg.websocket
 }
 
 func credentialFilename(authIndex string) string {

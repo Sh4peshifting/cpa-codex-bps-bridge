@@ -64,6 +64,43 @@ func TestSetupPresetAndConfigRevision(t *testing.T) {
 	if len(state.Presets) != 1 || !state.Presets[0].Ready {
 		t.Fatal("complete approved preset was not marked ready")
 	}
+	delete(fields, "bps-models")
+	delete(fields, "bps-websocket-url")
+	presetData, _ = json.Marshal([]oauthPreset{{ID: "unapproved-fixture", Default: true, Fields: fields}})
+	unapproved, err := parseSettings(nil)
+	if err != nil || unapproved.preset != "" || unapproved.oauthReady() {
+		t.Fatalf("unapproved preset was automatically activated: %v", err)
+	}
+	presetData, _ = json.Marshal([]oauthPreset{{ID: "approved-fixture", Authorized: true, Default: true, Fields: fields}})
+	clean, err := parseSettings(nil)
+	if err != nil || clean.preset != "approved-fixture" || !clean.oauthReady() || clean.configured() || clean.enabled {
+		t.Fatalf("approved default did not enable authorization alone: %v", err)
+	}
+	binding := credential{ClientID: clean.clientID, Audience: clean.audience, Issuer: clean.issuer, JWKS: clean.jwks, VerifyMode: "jwt"}
+	if !binding.matchesOAuth(&clean) || binding.matchesSettings(&clean) {
+		t.Fatal("authorization-only binding is not ready to forward")
+	}
+	transfer := clean
+	transfer.keyHash, transfer.models, transfer.websocket = key.Digest, []string{"fixture"}, "wss://fixture.invalid/responses"
+	if !transfer.sameOAuth(&clean) || !binding.matchesOAuth(&transfer) || binding.matchesSettings(&transfer) {
+		t.Fatal("forwarding config invalidated OAuth or enabled an unsealed binding")
+	}
+	binding.Endpoint = transfer.websocket
+	if !binding.matchesSettings(&transfer) {
+		t.Fatal("binding is invalid for the sealed forwarding endpoint")
+	}
+	transfer.websocket = "wss://different.invalid/responses"
+	if binding.matchesSettings(&transfer) {
+		t.Fatal("binding can be forwarded to an endpoint that was never sealed")
+	}
+	transfer.jwks = "https://different.invalid/keys"
+	if binding.matchesOAuth(&transfer) || transfer.sameOAuth(&clean) {
+		t.Fatal("binding survived a change to the JWT trust policy")
+	}
+	explicit, err := parseSettings([]byte(`{"bps-client-id":"administrator-client"}`))
+	if err != nil || explicit.preset != "" || explicit.oauthReady() {
+		t.Fatalf("default was applied to existing explicit OAuth settings: %v", err)
+	}
 	presetData = previousPresets
 	delete(input, "bps-jwks-url")
 	incomplete := decode[struct{ Missing []string }](t, check())

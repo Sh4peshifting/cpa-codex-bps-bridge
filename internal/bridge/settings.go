@@ -30,6 +30,7 @@ type settings struct {
 	verifyMode     string
 	issuer         string
 	jwks           string
+	workspaceClaim string
 	deviceFlow     string
 	preset         string
 	clientID       string
@@ -40,7 +41,17 @@ type settings struct {
 func (cfg *settings) hasModel(name string) bool { return slices.Contains(cfg.models, name) }
 
 func (cfg *settings) configured() bool {
-	return cfg.keyHash != "" && len(cfg.setupMissing()) == 0
+	return cfg.oauthReady() && len(cfg.forwardingMissing()) == 0
+}
+
+func (cfg *settings) oauthReady() bool { return len(cfg.oauthMissing()) == 0 }
+
+func (cfg *settings) sameOAuth(other *settings) bool {
+	return cfg.deviceFlow == other.deviceFlow && cfg.deviceEndpoint == other.deviceEndpoint &&
+		cfg.devicePoll == other.devicePoll && cfg.verifyURL == other.verifyURL && cfg.redirectURL == other.redirectURL &&
+		cfg.tokenEndpoint == other.tokenEndpoint && cfg.verifyMode == other.verifyMode && cfg.issuer == other.issuer &&
+		cfg.jwks == other.jwks && cfg.workspaceClaim == other.workspaceClaim && cfg.introspect == other.introspect &&
+		cfg.clientID == other.clientID && cfg.audience == other.audience && cfg.caFile == other.caFile && cfg.fallbackProxy == other.fallbackProxy
 }
 
 func parseSettings(raw []byte) (settings, error) {
@@ -49,23 +60,28 @@ func parseSettings(raw []byte) (settings, error) {
 	if err := yaml.Unmarshal(raw, &fields); err != nil {
 		return cfg, errors.New("plugin configuration must be a YAML mapping")
 	}
+	if fields == nil {
+		fields = make(map[string]yaml.Node)
+	}
 	if node, ok := fields["bps-preset"]; ok {
 		if node.ShortTag() != "!!str" || node.Decode(&cfg.preset) != nil {
 			return cfg, errors.New("bps-preset must be a preset ID")
 		}
-		if cfg.preset != "" {
-			preset, found := findPreset(cfg.preset)
-			if !found {
-				return cfg, errors.New("bps-preset is unknown")
-			}
-			for key, value := range preset.Fields {
-				if _, exists := fields[key]; !exists {
-					var defaultValue yaml.Node
-					if err := defaultValue.Encode(value); err != nil {
-						return cfg, errors.New("invalid built-in BPS preset")
-					}
-					fields[key] = defaultValue
+	} else if !hasOAuthOverrides(fields) {
+		cfg.preset = defaultPresetID()
+	}
+	if cfg.preset != "" {
+		preset, found := findPreset(cfg.preset)
+		if !found {
+			return cfg, errors.New("bps-preset is unknown")
+		}
+		for key, value := range preset.Fields {
+			if _, exists := fields[key]; !exists {
+				var defaultValue yaml.Node
+				if err := defaultValue.Encode(value); err != nil {
+					return cfg, errors.New("invalid built-in BPS preset")
 				}
+				fields[key] = defaultValue
 			}
 		}
 	}
@@ -110,6 +126,7 @@ func parseSettings(raw []byte) (settings, error) {
 		{"bps-introspection-url", &cfg.introspect, "https"},
 		{"bps-oauth-issuer", &cfg.issuer, "https"},
 		{"bps-jwks-url", &cfg.jwks, "https"},
+		{"bps-jwt-workspace-claim", &cfg.workspaceClaim, ""},
 		{"bps-verification-mode", &cfg.verifyMode, ""},
 		{"bps-device-flow", &cfg.deviceFlow, ""},
 		{"bps-device-poll-url", &cfg.devicePoll, "https"},
@@ -153,6 +170,9 @@ func parseSettings(raw []byte) (settings, error) {
 	if cfg.verifyMode != "introspection" && cfg.verifyMode != "jwt" {
 		return cfg, errors.New("bps-verification-mode must be jwt or introspection")
 	}
+	if cfg.workspaceClaim != "" && (cfg.workspaceClaim != "account" || cfg.verifyMode != "jwt") {
+		return cfg, errors.New("bps-jwt-workspace-claim supports account only in jwt mode")
+	}
 	if !validProxy(cfg.fallbackProxy) {
 		return cfg, errors.New("bps-proxy-url must be direct or a supported proxy URL")
 	}
@@ -164,7 +184,7 @@ func parseSettings(raw []byte) (settings, error) {
 		cfg.keyHash = hex.EncodeToString(digest)
 	}
 	if cfg.enabled && !cfg.configured() {
-		return cfg, errors.New("BPS activation requires a dedicated key digest and all OAuth setup fields")
+		return cfg, errors.New("BPS activation requires OAuth, a dedicated key digest, models and a WebSocket address")
 	}
 	return cfg, nil
 }

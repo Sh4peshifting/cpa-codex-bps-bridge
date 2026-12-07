@@ -64,4 +64,34 @@ func TestJWTProofBindsIssuerClientAndWorkspace(t *testing.T) {
 			t.Errorf("unexpected verification for %q: expires %v, err %v", tc.field, expires, err)
 		}
 	}
+	for _, tc := range []struct {
+		name, mode, selected, signedAccount, signedWorkspace string
+		want                                                 error
+	}{
+		{"personal account", "account", "personal", "personal", "", nil},
+		{"organization workspace", "account", "work", "work", "", nil},
+		{"other workspace", "account", "work", "personal", "", errTokenMismatch},
+		{"explicit conflict", "account", "work", "work", "other", errTokenMismatch},
+		{"issuer with no mapping", "", "work", "work", "", errTokenMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := cfg
+			profile.workspaceClaim = tc.mode
+			selected := accountIdentity{Account: tc.selected, User: account.User, Workspace: tc.selected}
+			claims := jwt.MapClaims{"iss": cfg.issuer, "aud": cfg.audience, "sub": "subject", "exp": now.Add(time.Hour).Unix(),
+				"client_id": cfg.clientID, "https://api.openai.com/auth": map[string]string{
+					"chatgpt_account_id": tc.signedAccount, "chatgpt_user_id": account.User, "workspace_id": tc.signedWorkspace,
+				}}
+			signed := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+			signed.Header["kid"] = "key1"
+			raw, err := signed.SignedString(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = verifySignedToken(t.Context(), server.Client(), &profile, raw, selected, now)
+			if !errors.Is(err, tc.want) {
+				t.Errorf("verification returned %v, want %v", err, tc.want)
+			}
+		})
+	}
 }
