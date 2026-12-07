@@ -1,4 +1,5 @@
 import {authStorageKey, signedInKey, rememberedKey, managementGet, managementPost} from './session.js';
+import {firstSetup} from './setup.js';
 
 const byID = (id) => document.getElementById(id);
 const login = byID('login');
@@ -21,6 +22,9 @@ const errors = new Map([
   ['host_auth_list_unavailable', 'CPA 暂时无法提供认证列表。请重试刷新。'],
   ['codex_identity_unavailable', '当前 Codex 文件缺少可验证的账号、用户或工作区身份。'],
   ['bps_credential_verification_failed', 'BPS 凭据验证失败。请确认授权账号、用户与工作区一致。'],
+  ['bps_credential_identity_mismatch', '授权账号、用户或工作区与选定的 Codex 文件不匹配。请重新授权。'],
+  ['bps_credential_expired', '服务方返回的 BPS 凭据已过期。请重新授权。'],
+  ['bps_credential_verifier_unavailable', 'BPS 签名密钥或验证服务暂不可用。请检查设置后重新授权。'],
   ['bps_oauth_not_configured', '请先配置已获许可的 BPS OAuth 端点。'],
   ['bps_reauthorization_required', '请重新授权此 BPS 账号。'],
   ['bps_device_authorization_denied', '服务方拒绝了这次设备授权。'],
@@ -35,6 +39,7 @@ let page = 1;
 let filters = {search: '', status: ''};
 let pending;
 let bindingFlow;
+const setup = firstSetup(() => void loadPage(page), (error) => failure(error, false));
 
 function readPanelKey() {
   try {
@@ -69,6 +74,7 @@ function failure(error, loginRequest) {
   if (code === 'access' || code === 'key' || loginRequest) {
     sessionKey = '';
     clearBinding();
+    setup.reset();
     list.hidden = true;
     clearRows();
     access.hidden = code !== 'access';
@@ -80,6 +86,7 @@ function failure(error, loginRequest) {
 async function connect(key) {
   const signal = beginRequest();
   sessionKey = '';
+  setup.reset();
   clearRows();
   list.hidden = true;
   access.hidden = true;
@@ -92,6 +99,8 @@ async function connect(key) {
         typeof status.version !== 'string') throw new Error('unexpected_response');
     sessionKey = key;
     page = 1;
+    await setup.open(key, status, signal);
+    if (signal.aborted) return;
     list.hidden = false;
     await loadPage(page);
   } catch (error) {
@@ -210,6 +219,7 @@ async function changeBinding(action, body) {
 
 async function beginBinding(authIndex) {
   clearBinding();
+  showStatus('正在获取设备码…');
   const flow = {controller: new AbortController()};
   bindingFlow = flow;
   try {
@@ -222,6 +232,7 @@ async function beginBinding(authIndex) {
     byID('verify-link').href = verified.href;
     byID('device-code').textContent = result.user_code;
     byID('device-flow').hidden = false;
+    showStatus('');
     const poll = async () => {
       try {
         const answer = await managementPost('bps/poll', sessionKey, {
@@ -252,6 +263,7 @@ function signedOut() {
   pending?.abort();
   clearBinding();
   sessionKey = '';
+  setup.reset();
   list.hidden = true;
   list.removeAttribute('aria-busy');
   access.hidden = true;

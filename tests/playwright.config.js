@@ -7,6 +7,7 @@ export default defineConfig({
   timeout: 45_000,
   use: {
     browserName: 'chromium',
+    ignoreHTTPSErrors: Boolean(process.env.CPA_TEST_SETUP_ORIGIN),
     launchOptions: {executablePath: process.env.CPA_TEST_CHROMIUM || undefined},
   },
 });
