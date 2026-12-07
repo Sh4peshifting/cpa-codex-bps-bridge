@@ -67,6 +67,7 @@ type introspectionReply struct {
 	Active   bool            `json:"active"`
 	ClientID string          `json:"client_id"`
 	Audience json.RawMessage `json:"aud"`
+	Issuer   string          `json:"iss"`
 	Subject  string          `json:"sub"`
 	Expires  int64           `json:"exp"`
 	accountIdentity
@@ -148,26 +149,39 @@ func audienceMatches(raw json.RawMessage, expected string) bool {
 }
 
 func verifyToken(ctx context.Context, client *http.Client, cfg *settings, token tokenReply, expected accountIdentity, now time.Time) (time.Time, error) {
-	if !strings.EqualFold(token.Type, "Bearer") || token.Token == "" || token.ExpiresIn < 1 ||
+	if !strings.EqualFold(token.Type, "Bearer") || token.Token == "" || len(token.Token) > 32<<10 || token.ExpiresIn < 0 ||
 		token.ExpiresIn > 365*24*60*60 || strings.ContainsAny(token.Token, " \t\r\n") {
-		return time.Time{}, errors.New("BPS OAuth returned an invalid bearer credential")
+		return time.Time{}, errTokenProof
 	}
-	proof, status, err := formRequest[introspectionReply](ctx, client, cfg.introspect,
-		url.Values{"token": {token.Token}, "client_id": {cfg.clientID}})
-	if err != nil || status != 200 || !proof.Active || proof.ClientID != cfg.clientID ||
-		!audienceMatches(proof.Audience, cfg.audience) || !proof.accountIdentity.complete() ||
-		proof.accountIdentity != expected || proof.Subject == "" {
-		return time.Time{}, errors.New("BPS credential failed issuer, audience or account identity verification")
+	var expiry time.Time
+	if cfg.verifyMode == "jwt" {
+		var err error
+		expiry, err = verifySignedToken(ctx, client, cfg, token.Token, expected, now)
+		if err != nil {
+			return time.Time{}, err
+		}
+	} else {
+		proof, status, err := formRequest[introspectionReply](ctx, client, cfg.introspect,
+			url.Values{"token": {token.Token}, "client_id": {cfg.clientID}})
+		if err != nil || status != 200 {
+			return time.Time{}, errTokenVerifier
+		}
+		if !proof.Active || proof.ClientID != cfg.clientID || !audienceMatches(proof.Audience, cfg.audience) ||
+			(cfg.issuer != "" && proof.Issuer != cfg.issuer) || proof.Subject == "" {
+			return time.Time{}, errTokenProof
+		}
+		if !proof.accountIdentity.complete() || proof.accountIdentity != expected {
+			return time.Time{}, errTokenMismatch
+		}
+		expiry = time.Unix(proof.Expires, 0)
 	}
-	expires := time.Unix(proof.Expires, 0)
-	local := now.Add(time.Duration(token.ExpiresIn) * time.Second)
-	if local.Before(expires) {
-		expires = local
+	if cap := now.Add(time.Duration(token.ExpiresIn) * time.Second); token.ExpiresIn > 0 && cap.Before(expiry) {
+		expiry = cap
 	}
-	if !expires.After(now) {
-		return time.Time{}, errors.New("BPS credential has expired")
+	if !expiry.After(now) {
+		return time.Time{}, errTokenExpired
 	}
-	return expires, nil
+	return expiry, nil
 }
 
 type bindingRequest struct {
@@ -287,7 +301,7 @@ func (cfg *settings) approvedVerificationURL(raw string) bool {
 }
 
 func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client) (deviceReply, int, error) {
-	if cfg.devicePoll == "" {
+	if cfg.deviceFlow == "rfc8628" {
 		return formRequest[deviceReply](ctx, client, cfg.deviceEndpoint, url.Values{"client_id": {cfg.clientID}})
 	}
 	prompt, status, err := jsonRequest[struct {
@@ -342,18 +356,31 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 	}
 	delete(p.logins, handle)
 	if status != 200 || token.Error != "" {
+		if token.Error == "expired_token" {
+			return managementError(403, "bps_device_session_expired")
+		}
 		return managementError(403, "bps_device_authorization_denied")
 	}
-	expiry, err := verifyToken(ctx, client, cfg, token, expected, now)
+	expiry, err := verifyToken(ctx, client, cfg, token, expected, time.Now())
 	if err != nil {
-		return managementError(403, "bps_credential_verification_failed")
+		if errors.Is(err, errTokenVerifier) {
+			return managementError(502, err.Error())
+		}
+		return managementError(403, err.Error())
 	}
 	current, currentProxy, err := p.codexIdentity(index)
 	if err != nil || current != expected {
 		return managementError(409, "codex_identity_changed")
 	}
+	if !expiry.After(time.Now()) {
+		return managementError(403, errTokenExpired.Error())
+	}
+	if p.settings.Load().setupRevision() != cfg.setupRevision() {
+		return managementError(409, "bps_device_session_expired")
+	}
 	cred := credential{Type: provider, BoundIndex: index, Identity: expected, Token: token.Token,
-		ClientID: cfg.clientID, Audience: cfg.audience, Issuer: cfg.introspect, Endpoint: cfg.websocket,
+		ClientID: cfg.clientID, Audience: cfg.audience, Introspection: cfg.introspect, Issuer: cfg.issuer,
+		JWKS: cfg.jwks, VerifyMode: cfg.verifyMode, Endpoint: cfg.websocket,
 		Expires: expiry, ProxyURL: currentProxy, Disabled: true}
 	if p.writeCredential(cred) != nil {
 		return managementError(503, "bps_credential_save_failed")
@@ -362,7 +389,7 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 }
 
 func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client, state *loginState) (tokenReply, int, error) {
-	if cfg.devicePoll == "" {
+	if cfg.deviceFlow == "rfc8628" {
 		return formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
 			"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
 			"client_id":  {cfg.clientID}, "device_code": {state.deviceCode},

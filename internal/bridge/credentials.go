@@ -25,17 +25,20 @@ func (id accountIdentity) complete() bool {
 }
 
 type credential struct {
-	Type       string          `json:"type"`
-	BoundIndex string          `json:"codex_auth_index"`
-	Identity   accountIdentity `json:"identity"`
-	Token      string          `json:"access_token"`
-	ClientID   string          `json:"client_id"`
-	Audience   string          `json:"audience"`
-	Issuer     string          `json:"introspection_endpoint"`
-	Endpoint   string          `json:"websocket_endpoint"`
-	Expires    time.Time       `json:"expires_at"`
-	ProxyURL   string          `json:"proxy_url,omitempty"`
-	Disabled   bool            `json:"disabled"`
+	Type          string          `json:"type"`
+	BoundIndex    string          `json:"codex_auth_index"`
+	Identity      accountIdentity `json:"identity"`
+	Token         string          `json:"access_token"`
+	ClientID      string          `json:"client_id"`
+	Audience      string          `json:"audience"`
+	Introspection string          `json:"introspection_endpoint"`
+	Issuer        string          `json:"issuer,omitempty"`
+	JWKS          string          `json:"jwks_url,omitempty"`
+	VerifyMode    string          `json:"verification_mode,omitempty"`
+	Endpoint      string          `json:"websocket_endpoint"`
+	Expires       time.Time       `json:"expires_at"`
+	ProxyURL      string          `json:"proxy_url,omitempty"`
+	Disabled      bool            `json:"disabled"`
 }
 
 func parseCredential(raw []byte) (credential, bool) {
@@ -46,8 +49,12 @@ func parseCredential(raw []byte) (credential, bool) {
 }
 
 func (cred credential) matchesSettings(cfg *settings) bool {
+	if cred.VerifyMode == "" {
+		cred.VerifyMode = "introspection"
+	}
 	return cfg.configured() && cred.ClientID == cfg.clientID && cred.Audience == cfg.audience &&
-		cred.Issuer == cfg.introspect && cred.Endpoint == cfg.websocket
+		cred.VerifyMode == cfg.verifyMode && cred.Issuer == cfg.issuer && cred.Endpoint == cfg.websocket &&
+		(cred.VerifyMode == "jwt" && cred.JWKS == cfg.jwks || cred.VerifyMode == "introspection" && cred.Introspection == cfg.introspect)
 }
 
 func credentialFilename(authIndex string) string {

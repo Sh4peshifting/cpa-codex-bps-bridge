@@ -45,6 +45,14 @@ type pageQuery struct {
 }
 
 func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
+	if req.Method == http.MethodPost {
+		switch req.Path {
+		case management + "/setup/key":
+			return generateSetupKey()
+		case management + "/setup/validate":
+			return p.validateSetup(req.Body)
+		}
+	}
 	if req.Method == http.MethodPost && strings.HasPrefix(req.Path, management+"/bps/") {
 		return p.binding(req)
 	}
@@ -55,6 +63,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		return serveResource(asset)
 	}
 	switch req.Path {
+	case management + "/setup":
+		return p.setup()
 	case management + "/status":
 		cfg := p.settings.Load()
 		status := "bps_disabled"
@@ -64,7 +74,7 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		return managementJSON(http.StatusOK, map[string]any{
 			"version": p.version, "tested_host": testedHost,
 			"bps_available": cfg.enabled, "bps_status": status,
-			"bps_configured": cfg.configured(), "page_size": cfg.pageSize,
+			"bps_configured": cfg.configured(), "page_size": cfg.pageSize, "setup_revision": cfg.setupRevision(),
 		})
 	case management + "/accounts":
 		cfg := p.settings.Load()
