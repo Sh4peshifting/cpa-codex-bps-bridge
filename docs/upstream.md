@@ -19,3 +19,15 @@ CPA C ABI 版本为 1。SDK RPC schema 版本为 11，schema 6 起支持无 HTML
 - bps-local-public 描述设备码和本地交互浏览器两条独立登录路径，标明 BPS 是内部产品接口。它的 `--check` 和成功登录均无法证明生成权限，CLI 不自动刷新。参见 [使用说明](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/docs/USAGE.md)。
 - Codex-Manager 有独立的 BPS 绑定、代理和上游 ID 检查，也把转发标为实验功能。参考实现无法提供服务方对本插件的授权，亦不能把本地解析的 JWT 声明当作签名、受众或生成权限的验证。参见 [实验功能说明](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/docs/en/bps-forwarding.md) 和 [账号实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs)。
 - 设备码适合无桌面部署，但仍需服务方允许该客户端和部署场景。浏览器备选方案需注册适用的回调，并处理 OAuth state、PKCE 和工作区确认。两种方式都需要上游提供可验证的签发主体、受众、账号、用户、工作区及有效期。此阶段没有执行真实 BPS 登录、生成或刷新。
+
+## BPS 默认预设验收
+
+| 项目 | 固定版本源码提供的信息 | 发布前仍需确认 |
+| --- | --- | --- |
+| OAuth Client ID | Codex-Manager 引用一个 BPS 客户端 ID | 服务方批准本插件使用的 ID 及对应权限 |
+| 设备码、轮询和浏览器确认 | `/api/accounts/deviceauth/usercode`、`/api/accounts/deviceauth/token`、`/api/accounts/deviceauth/authorize`。确认页使用 Client ID 查询参数 | 与获准客户端配套的实际端点 |
+| PKCE 回调和 Token 交换 | `/basispoints/deviceauth/callback` 和 `/oauth/token?unified=true`。轮询返回授权码、verifier、S256 challenge | 获准的回调和 Token 交换地址 |
+| JWT | 参考实现读取 `client_id`、账号、用户和 `exp` | 可作为本插件信任配置的 Issuer、Audience、JWKS，以及账号代表工作区时的签发方声明约定 |
+| 真实验收 | 本地 fixture 可验证协议和签名失败路径 | 获准的测试账号由用户亲自确认设备码，随后验证批准的 WSS 地址和模型能返回完整 SSE |
+
+仓库的内置模板保持未获准状态。默认选择逻辑通过本地签名 fixture 验证。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs)

@@ -26,10 +26,14 @@ const errors = new Map([
   ['bps_credential_expired', '服务方返回的 BPS 凭据已过期。请重新授权。'],
   ['bps_credential_verifier_unavailable', 'BPS 签名密钥或验证服务暂不可用。请检查设置后重新授权。'],
   ['bps_oauth_not_configured', '请先配置已获许可的 BPS OAuth 端点。'],
+  ['bps_forwarding_not_configured', '请先保存专用 Key、获准模型和 BPS 转发地址。'],
+  ['bps_upstream_changed', 'BPS 转发地址已变更。请确认新地址并重新授权。'],
   ['bps_reauthorization_required', '请重新授权此 BPS 账号。'],
   ['bps_device_authorization_denied', '服务方拒绝了这次设备授权。'],
   ['bps_device_session_expired', '设备码已过期，请重新开始授权。'],
   ['bps_device_authorization_failed', '无法从服务方取得设备码。'],
+  ['bps_device_authorization_disabled', '服务方未开启设备码登录。请检查账号的安全设置后重试。'],
+  ['bps_device_rate_limited', '服务方暂时限制申请设备码。请稍后重试。'],
   ['bps_token_request_failed', '无法从服务方取得 BPS 凭据。'],
   ['bps_credential_save_failed', 'CPA 无法保存 BPS 凭据。'],
 ]);
@@ -126,8 +130,8 @@ async function loadPage(requestedPage) {
         !Number.isInteger(data.pages) || !Number.isInteger(data.total)) {
       throw new Error('unexpected_response');
     }
-    const bpsConfigured = data.bps_configured === true;
-    byID('bps-column').hidden = !bpsConfigured;
+    const oauthReady = (data.bps_oauth_ready ?? data.bps_configured) === true;
+    byID('bps-column').hidden = !oauthReady;
     page = data.page;
     const newRows = document.createDocumentFragment();
     for (const entry of data.accounts) {
@@ -138,7 +142,7 @@ async function loadPage(requestedPage) {
       badge.dataset.state = knownStatus.has(entry.status) ? entry.status : 'unknown';
       badge.textContent = knownStatus.get(entry.status) ?? '未知';
       row.insertCell().append(badge);
-      if (bpsConfigured) renderBPS(row.insertCell(), entry);
+      if (oauthReady) renderBPS(row.insertCell(), entry, data.bps_configured === true);
       newRows.append(row);
     }
     rows.replaceChildren(newRows);
@@ -156,10 +160,10 @@ async function loadPage(requestedPage) {
 
 const bindingLabels = {
   unbound: '未授权', disabled: '已授权，未启用', enabled: '已启用',
-  expired: '需重新授权', unavailable: '授权状态不可用',
+  expired: '需重新授权', unavailable: '授权状态不可用', upstream_changed: '转发地址已变更，需重新授权',
 };
 
-function renderBPS(cell, entry) {
+function renderBPS(cell, entry, forwardingReady) {
   const state = entry.bps?.state ?? 'unavailable';
   const summary = document.createElement('span');
   summary.textContent = bindingLabels[state] ?? bindingLabels.unavailable;
@@ -181,9 +185,12 @@ function renderBPS(cell, entry) {
   };
   if (entry.status !== 'disabled') {
     button(state === 'unbound' ? '授权' : '重新授权', '为同一账号绑定独立的 BPS 凭据。',
-      () => beginBinding(entry.auth_index));
+      () => beginBinding(entry));
   }
-  if (state === 'disabled' || state === 'enabled') {
+  if (state === 'disabled' && entry.status !== 'disabled' || state === 'enabled') {
+    button('设置转发', '为已验证的绑定配置专用 Key 和模型。', () => setup.beginForwarding(entry.auth_index, entry.name));
+  }
+  if (state === 'enabled' || state === 'disabled' && forwardingReady) {
     const enabled = state === 'disabled';
     button(enabled ? '启用' : '停用', '只影响使用专用 Key 发起的 BPS 请求。',
       () => changeBinding('toggle', {auth_index: entry.auth_index, enabled}));
@@ -217,7 +224,8 @@ async function changeBinding(action, body) {
   }
 }
 
-async function beginBinding(authIndex) {
+async function beginBinding(entry) {
+  const authIndex = entry.auth_index;
   clearBinding();
   showStatus('正在获取设备码…');
   const flow = {controller: new AbortController()};
@@ -240,11 +248,13 @@ async function beginBinding(authIndex) {
         }, flow.controller.signal);
         if (bindingFlow !== flow) return;
         if (answer.status === 'pending') {
-          flow.timer = window.setTimeout(poll, 1000 * result.interval);
+          flow.timer = window.setTimeout(poll, 1000 * (answer.interval ?? result.interval));
           return;
         }
+        if (answer.status !== 'bound') throw new Error('unexpected_response');
         clearBinding();
         await loadPage(page);
+        if (sessionKey) setup.beginForwarding(authIndex, entry.name);
       } catch (error) {
         if (bindingFlow !== flow) return;
         clearBinding();

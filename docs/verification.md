@@ -13,7 +13,9 @@
 
 当前桥接支持 HTTP Responses SSE、非流式 JSON、instructions、完整历史、指定 reasoning effort 及单次客户端函数调用。客户端 WebSocket、图片、结构化输出、并行和托管工具、`previous_response_id` 和 `item_reference` 会明确拒绝。测试覆盖 PKCE、身份不一致、普通/专用 Key 同名模型选路、BPS 缺凭据停止、模型列表、函数转换、下一轮文本结果回传、未声明函数拒绝、客户端断开后的取消、绑定停用和原账号删除清理。转发经过 TLS，本地测试使用独立的临时 CA。
 
-首次设置浏览器测试从没有 BPS 字段的 CPA 配置开始，在页面填写预设参数、生成 Key、保存、在模拟服务方授权页确认、绑定、启用并调用真实的 CPA `/v1/responses`。用本地 RSA JWKS 验证错误签名、错误受众、过期和工作区不匹配均无法保存凭据。测试还覆盖写入后热加载拒绝及重试、商店元数据保留、普通 Key 原生路由，以及重开页面输入已有专用 Key。
+首次设置浏览器测试通过商店 SDK 安装包启动真实 CPA。先在高级设置填写授权 fixture，在专用 Key、模型、WSS 地址和转发开关均未设置时取得设备码。模拟服务方确认后，测试保存原凭据并在页面生成 Key、选择模型、启用转发，随后调用真实的 CPA `/v1/responses`。本地 RSA JWKS 覆盖错误签名、错误受众、过期和工作区不匹配。也验证浏览器读取轮询限速、配置热加载拒绝及重试、商店元数据保留、普通 Key 原生路由、非空 SSE 成功条件，以及重开页面输入已有专用 Key。
+
+另用 Go 构建覆盖注入仅测试用的授权预设，在无 OAuth 或转发配置的新 CPA 中验证自动加载预设、仅开启 OAuth 能力并成功取得设备码。这个预设未写入源码或常规安装包。
 
 HTTP Responses 接受 `include: ["reasoning.encrypted_content"]`。底层 BPS 请求保持原帧格式。若上游的 reasoning 项带 `encrypted_content`，客户端收到原字段及其值。上游未提供时不会生成该字段。当前完整输入历史仍限于受支持的消息和函数项。CPA v8.1.15 的原生 Chat Completions 转换以 `codex` 方言为目标，默认加入并行工具等字段。本插件的 `openai-response` 执行器尚未验证通过该方言的双向转换，专用 Key 仍使用 HTTP Responses。
 

@@ -25,40 +25,12 @@
       </form>
     </section>
 
-    <details id="setup" class="card" hidden>
-      <summary>首次设置 / BPS 配置</summary>
-      <form id="setup-form" method="post" autocomplete="off">
-        <label for="preset">OAuth 预设</label>
-        <select id="preset"></select>
-        <p id="preset-status" class="muted"></p>
-        <div id="setup-fields" class="setup-fields"></div>
-        <label for="setup-models">允许的模型</label>
-        <input id="setup-models" list="preset-models" placeholder="输入服务方批准的原模型名，多个用逗号分隔">
-        <datalist id="preset-models"></datalist>
-        <p id="setup-missing" class="muted"></p>
-        <div class="setup-actions">
-          <button id="generate-key" type="button">生成专用 CPA Key</button>
-          <span id="key-state" class="muted"></span>
-        </div>
-        <div id="key-reveal" class="notice" hidden>
-          <label for="generated-key">专用 CPA Key 只显示一次，请复制保管</label>
-          <input id="generated-key" type="text" autocomplete="off" readonly>
-          <div class="setup-actions">
-            <button id="copy-generated-key" type="button">复制 Key</button>
-            <button id="hide-generated-key" type="button">隐藏 Key</button>
-          </div>
-        </div>
-        <label class="setup-toggle"><input id="setup-enabled" type="checkbox"> 启用 BPS 调用</label>
-        <button class="primary" id="save-setup" type="submit">保存并验证生效</button>
-        <p id="setup-result" role="status" aria-live="polite" hidden></p>
-      </form>
-    </details>
-
     <section id="diagnostics" class="card" aria-labelledby="accounts-title" hidden>
       <header class="section-header">
         <h2 id="accounts-title">Codex 认证文件</h2>
         <button id="refresh" type="button">刷新</button>
       </header>
+      <p id="oauth-hint" class="muted" hidden></p>
       <form id="search-form" method="post" class="filters">
         <div>
           <label for="search">文件名</label>
@@ -103,6 +75,35 @@
       </nav>
     </section>
 
+    <section id="forwarding-setup" class="card" aria-labelledby="forwarding-title" hidden>
+      <h2 id="forwarding-title">配置 BPS 转发</h2>
+      <form id="forwarding-form" method="post" autocomplete="off">
+        <p id="forward-account" class="muted"></p>
+        <div class="setup-actions">
+          <button id="generate-key" type="button">生成专用 CPA Key</button>
+          <span id="key-state" class="muted"></span>
+        </div>
+        <div id="key-reveal" class="notice" hidden>
+          <label for="generated-key">专用 CPA Key 只显示一次，请复制保管</label>
+          <input id="generated-key" type="text" autocomplete="off" readonly>
+          <div class="setup-actions">
+            <button id="copy-generated-key" type="button">复制 Key</button>
+            <button id="hide-generated-key" type="button">隐藏 Key</button>
+          </div>
+        </div>
+        <div id="forward-models" hidden>
+          <label for="setup-models">允许的模型</label>
+          <input id="setup-models" list="preset-models" placeholder="输入服务方批准的原模型名，多个用逗号分隔">
+          <datalist id="preset-models"></datalist>
+        </div>
+        <label id="forward-endpoint" hidden>获准的 BPS WebSocket 地址
+          <input id="forward-websocket" maxlength="2048">
+        </label>
+        <button class="primary" id="save-forwarding" type="submit" hidden>保存并启用转发</button>
+        <p id="forward-result" role="status" aria-live="polite" hidden></p>
+      </form>
+    </section>
+
     <section id="test-call" class="card" aria-labelledby="test-title" hidden>
       <h2 id="test-title">测试 BPS 调用</h2>
       <form id="test-form" method="post" autocomplete="off">
@@ -117,6 +118,19 @@
       <p id="test-result" role="status" aria-live="polite" hidden></p>
       <pre id="test-output" hidden></pre>
     </section>
+
+    <details id="setup" class="card" hidden>
+      <summary>高级设置 / 自定义 OAuth</summary>
+      <form id="setup-form" method="post" autocomplete="off">
+        <label for="preset">OAuth 预设</label>
+        <select id="preset"></select>
+        <p id="preset-status" class="muted"></p>
+        <div id="setup-fields" class="setup-fields"></div>
+        <p id="setup-missing" class="muted"></p>
+        <button class="primary" id="save-setup" type="submit">保存并验证生效</button>
+        <p id="setup-result" role="status" aria-live="polite" hidden></p>
+      </form>
+    </details>
   </main>
 </body>
 </html>

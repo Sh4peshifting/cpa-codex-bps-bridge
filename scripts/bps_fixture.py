@@ -74,6 +74,7 @@ def mock_bps(directory, *, signed=False):
     mismatch = threading.Event()
     canceled = threading.Event()
     approved = threading.Event()
+    rate_limited = threading.Event()
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     grant = secrets.token_urlsafe(24)
@@ -124,10 +125,16 @@ def mock_bps(directory, *, signed=False):
                     assert fields == {"client_id": CLIENT_ID}
                     approved.clear()
                     obj = {"device_auth_id": device_code, "user_code": "TEST-CODE", "interval": "1"}
+                    if signed:
+                        obj["usercode"] = obj.pop("user_code")
                 else:
                     assert fields == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
                     if signed and not approved.is_set():
                         self.send_json({"error": "deviceauth_authorization_pending"}, 403)
+                        return
+                    if signed and not rate_limited.is_set():
+                        rate_limited.set()
+                        self.send_payload(b"", "text/plain", 429)
                         return
                     obj = {"authorization_code": grant, "code_verifier": verifier, "code_challenge": challenge}
                 self.send_json(obj)
@@ -213,6 +220,10 @@ def mock_bps(directory, *, signed=False):
                 send_frame(self.wfile, {"type": "response.output_item.done", "output_index": 0, "item": reasoning})
             if prompt == "failure fixture":
                 send_frame(self.wfile, {"type": "response.failed", "status": 502})
+                self.close_connection = True
+                return
+            if prompt == "empty fixture":
+                send_frame(self.wfile, {"type": "response.completed", "response": {**response, "output": []}})
                 self.close_connection = True
                 return
             if prompt in ("function fixture", "invalid function fixture"):

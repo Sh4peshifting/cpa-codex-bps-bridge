@@ -9,11 +9,12 @@ const fieldSpecs = [
   ['bps-device-verification-url', '授权验证页'], ['bps-oauth-redirect-url', 'OAuth 回调地址'],
   ['bps-token-url', 'Token 交换地址'], ['bps-oauth-issuer', '预期签发方（Issuer）'],
   ['bps-jwks-url', '签名公钥地址（JWKS）'], ['bps-introspection-url', 'Introspection 地址'],
+  ['bps-jwt-workspace-claim', 'JWT 工作区声明', {'': '独立工作区声明', account: '签发方以账号 ID 表示工作区'}],
   ['bps-websocket-url', 'BPS WebSocket 地址'],
 ];
 const labels = new Map([...fieldSpecs, ['bps-models', '允许的模型'], ['bps-key-sha256', '专用 CPA Key']]);
 const pkceFields = ['bps-device-poll-url', 'bps-device-verification-url', 'bps-oauth-redirect-url'];
-const baseRequired = ['bps-client-id', 'bps-audience', 'bps-device-url', 'bps-token-url', 'bps-websocket-url'];
+const baseRequired = ['bps-client-id', 'bps-audience', 'bps-device-url', 'bps-token-url'];
 
 function option(value, text = value) {
   return new Option(text, value);
@@ -28,6 +29,7 @@ function feedback(id, message, bad = false) {
 
 export function firstSetup(onSaved, onManagementError) {
   const panel = byID('setup');
+  const forwarding = byID('forwarding-setup');
   const test = byID('test-call');
   const presetControl = byID('preset');
   const models = byID('setup-models');
@@ -36,6 +38,7 @@ export function firstSetup(onSaved, onManagementError) {
   const revealKey = byID('generated-key');
   const saveButton = byID('save-setup');
   const generateButton = byID('generate-key');
+  const forwardButton = byID('save-forwarding');
   const sendButton = byID('send-test');
   const missing = byID('setup-missing');
   const inputs = new Map();
@@ -57,14 +60,16 @@ export function firstSetup(onSaved, onManagementError) {
   let generated;
   let generatedIsActive;
   let savedModels;
+  let activeFields;
+  let activeOAuth;
+  let defaultPreset;
+  let account;
 
   function renderFields(fields) {
     for (const [name, input] of inputs) {
       input.value = fields[name] ?? (input instanceof HTMLSelectElement ? input.options[0].value : '');
     }
-    models.value = (fields['bps-models'] ?? []).join(', ');
     const selected = presets.find((preset) => preset.id === presetControl.value);
-    byID('preset-models').replaceChildren(...(selected?.fields['bps-models'] ?? []).map((model) => option(model)));
     byID('preset-status').textContent = !selected ? '' : selected.ready ? '预设已包含服务方批准的参数。' : '请填入服务方批准的参数。';
     checkFields();
   }
@@ -78,13 +83,11 @@ export function firstSetup(onSaved, onManagementError) {
     const jwt = inputs.get('bps-verification-mode').value === 'jwt';
     for (const id of pkceFields) inputs.get(id).parentElement.hidden = !pkce;
     inputs.get('bps-jwks-url').parentElement.hidden = !jwt;
+    inputs.get('bps-jwt-workspace-claim').parentElement.hidden = !jwt;
     inputs.get('bps-introspection-url').parentElement.hidden = jwt;
     const required = [...baseRequired, ...(pkce ? pkceFields : []),
       ...(jwt ? ['bps-oauth-issuer', 'bps-jwks-url'] : ['bps-introspection-url'])];
-    const absent = required.filter((id) => !inputs.get(id).value.trim());
-    if (!models.value.split(/[\s,，]+/).some(Boolean)) absent.push('bps-models');
-    if (!savedKey && !generated) absent.push('bps-key-sha256');
-    describeMissing(absent);
+    describeMissing(required.filter((id) => !inputs.get(id).value.trim()));
   }
 
   function hideKey() {
@@ -96,6 +99,8 @@ export function firstSetup(onSaved, onManagementError) {
     session?.controller.abort();
     session = undefined;
     panel.hidden = true;
+    forwarding.hidden = true;
+    account = undefined;
     test.hidden = true;
     testKey.value = '';
     generated = undefined;
@@ -103,14 +108,16 @@ export function firstSetup(onSaved, onManagementError) {
     savedKey = false;
     savedModels = [];
     hideKey();
-    for (const button of [saveButton, generateButton, sendButton]) button.disabled = false;
-    for (const id of ['setup-result', 'test-result', 'test-output']) feedback(id, '');
+    for (const button of [saveButton, generateButton, forwardButton, sendButton]) button.disabled = false;
+    for (const id of ['setup-result', 'forward-result', 'oauth-hint', 'test-result', 'test-output']) feedback(id, '');
   }
 
   function updateKeyState() {
     byID('key-state').textContent = generated && !generatedIsActive ? '新 Key 待保存，保存后替换原 Key。' :
       savedKey ? '已配置专用 Key' : '尚未生成专用 Key';
     testKey.placeholder = generatedIsActive ? '留空使用本页生成的 Key' : '输入已保存的专用 Key';
+    byID('forward-models').hidden = !savedKey && !generated;
+    forwardButton.hidden = !savedKey && !generated;
   }
 
   function updateTestModels(list) {
@@ -121,6 +128,25 @@ export function firstSetup(onSaved, onManagementError) {
     test.hidden = list.length === 0;
   }
 
+  function updateOAuthHint() {
+    feedback('oauth-hint', activeOAuth ? '选择一个 Codex 文件进行 BPS 设备码授权。' :
+      (defaultPreset ? 'OAuth 配置尚未就绪，请检查高级设置。' : '当前安装包没有经验证的默认 OAuth 预设。已有获准参数时，可在高级设置中配置。'));
+  }
+
+  function beginForwarding(index, name) {
+    account = index;
+    forwarding.hidden = false;
+    byID('forward-account').textContent = `已授权 ${name}`;
+    byID('forward-endpoint').hidden = Boolean(activeFields['bps-websocket-url']);
+    byID('forward-websocket').value = activeFields['bps-websocket-url'] ?? '';
+    models.value = (activeFields['bps-models'] ?? []).join(', ');
+    const preset = presets.find((item) => item.id === activeFields['bps-preset']);
+    byID('preset-models').replaceChildren(...(preset?.fields['bps-models'] ?? []).map((model) => option(model)));
+    updateKeyState();
+    feedback('forward-result', '');
+    forwarding.scrollIntoView({block: 'nearest'});
+  }
+
   async function open(key, status, signal) {
     reset();
     const state = {key, controller: new AbortController()};
@@ -128,15 +154,18 @@ export function firstSetup(onSaved, onManagementError) {
     const data = await managementGet('setup', key, null, signal);
     if (session !== state || signal.aborted) return;
     presets = data.presets;
+    defaultPreset = data.default_preset;
+    activeOAuth = status.bps_oauth_ready;
+    activeFields = data.fields;
     savedKey = data.key_configured;
     presetControl.replaceChildren(option('', '自定义'), ...presets.map((preset) => option(preset.id, preset.label)));
     presetControl.value = data.fields['bps-preset'];
-    byID('setup-enabled').checked = status.bps_available || !status.bps_configured;
     renderFields(data.fields);
     updateKeyState();
     updateTestModels(status.bps_configured ? data.fields['bps-models'] : []);
+    updateOAuthHint();
     panel.hidden = false;
-    panel.open = !status.bps_configured;
+    panel.open = false;
   }
 
   presetControl.addEventListener('change', () => {
@@ -144,13 +173,12 @@ export function firstSetup(onSaved, onManagementError) {
     if (preset) renderFields(preset.fields);
     else {
       byID('preset-status').textContent = '';
-      byID('preset-models').replaceChildren();
       checkFields();
     }
   });
   byID('setup-form').addEventListener('input', checkFields);
   generateButton.addEventListener('click', async () => {
-    if (!session) return;
+    if (!session || !account) return;
     const state = session;
     generateButton.disabled = true;
     try {
@@ -163,7 +191,6 @@ export function firstSetup(onSaved, onManagementError) {
       byID('key-reveal').hidden = false;
       revealKey.select();
       updateKeyState();
-      checkFields();
     } catch (error) {
       if (session === state) onManagementError(error);
     } finally {
@@ -178,61 +205,89 @@ export function firstSetup(onSaved, onManagementError) {
       hideKey();
     } catch {
       revealKey.select();
-      feedback('setup-result', '请复制已选中的 Key，然后隐藏。');
+      feedback('forward-result', '请复制已选中的 Key，然后隐藏。');
     }
   });
 
-  byID('setup-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (!session) return;
+  async function saveConfig(draft, resultID, selectedAccount) {
     const state = session;
     const signal = state.controller.signal;
     saveButton.disabled = true;
     generateButton.disabled = true;
-    feedback('setup-result', '正在验证配置…');
-    const draft = Object.fromEntries([...inputs].map(([name, input]) => [name, input.value.trim()]));
-    draft['bps-preset'] = presetControl.value;
-    draft['bps-enabled'] = byID('setup-enabled').checked;
-    draft['bps-models'] = models.value.trim().split(/[\s,，]+/).filter(Boolean);
-    if (draft['bps-device-flow'] !== 'bps-pkce') {
-      draft['bps-device-poll-url'] = '';
-      draft['bps-oauth-redirect-url'] = '';
-    }
-    if (generated && !generatedIsActive) draft['bps-key-sha256'] = generated.digest;
+    forwardButton.disabled = true;
+    feedback(resultID, '正在验证配置…');
     try {
       const validation = await managementPost('setup/validate', state.key, draft, signal);
       if (session !== state) return;
       if (validation.missing?.length) {
-        describeMissing(validation.missing);
-        feedback('setup-result', '请补齐缺少的字段。', true);
+        feedback(resultID, `还需填写 ${validation.missing.map((name) => labels.get(name) ?? name).join('、')}`, true);
         return;
       }
       if (!validation.patch || !validation.revision) throw new Error('unexpected_response');
       await managementPatch('config', state.key, validation.patch, signal);
-      feedback('setup-result', '配置已保存，正在确认 CPA 热加载…');
+      feedback(resultID, '配置已保存，正在确认 CPA 热加载…');
       if (!await waitForReload(state.key, validation.revision, signal)) {
         if (session === state) {
-          feedback('setup-result', '配置已保存，但 CPA 未报告新配置生效。请检查宿主日志并重试保存。', true);
+          feedback(resultID, '配置已保存，但 CPA 未报告新配置生效。请检查宿主日志并重试保存。', true);
         }
         return;
       }
       if (session !== state) return;
-      savedKey = true;
-      if (generated) generatedIsActive = true;
+      activeFields = validation.patch;
+      activeOAuth = true;
+      if (draft['bps-key-sha256']) savedKey = generatedIsActive = true;
       updateKeyState();
-      updateTestModels(validation.patch['bps-models']);
-      feedback('setup-result', '配置已生效。请选择 Codex 文件进行授权并启用。');
+      updateOAuthHint();
+      if (selectedAccount) {
+        try {
+          await managementPost('bps/toggle', state.key, {auth_index: selectedAccount, enabled: true}, signal);
+        } catch (error) {
+          if (error.message === 'key' || error.message === 'access') throw error;
+          feedback(resultID, '配置已生效，账号启用失败。请在账号列表检查授权或重试。', true);
+          onSaved();
+          return;
+        }
+        if (session !== state) return;
+        updateTestModels(validation.patch['bps-models']);
+        feedback(resultID, '配置已生效，账号已启用。');
+      } else {
+        byID('forward-endpoint').hidden = Boolean(activeFields['bps-websocket-url']);
+        feedback(resultID, '配置已生效。请选择 Codex 文件进行授权。');
+      }
       onSaved();
     } catch (error) {
       if (session !== state) return;
       if (error.message === 'key' || error.message === 'access') onManagementError(error);
-      else feedback('setup-result', error.detail || '无法保存配置，请检查表单和 CPA 管理接口后重试。', true);
+      else feedback(resultID, error.detail || '无法保存配置，请检查表单和 CPA 管理接口后重试。', true);
     } finally {
       if (session === state) {
         saveButton.disabled = false;
         generateButton.disabled = false;
+        forwardButton.disabled = false;
       }
     }
+  }
+
+  byID('setup-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!session) return;
+    const draft = Object.fromEntries([...inputs].map(([name, input]) => [name, input.value.trim()]));
+    draft['bps-preset'] = presetControl.value;
+    if (draft['bps-device-flow'] !== 'bps-pkce') {
+      draft['bps-device-poll-url'] = '';
+      draft['bps-oauth-redirect-url'] = '';
+    }
+    if (draft['bps-verification-mode'] !== 'jwt') draft['bps-jwt-workspace-claim'] = '';
+    void saveConfig(draft, 'setup-result');
+  });
+
+  byID('forwarding-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!session || !account) return;
+    const draft = {'bps-enabled': true, 'bps-models': models.value.trim().split(/[\s,，]+/).filter(Boolean)};
+    if (generated && !generatedIsActive) draft['bps-key-sha256'] = generated.digest;
+    if (!byID('forward-endpoint').hidden) draft['bps-websocket-url'] = byID('forward-websocket').value.trim();
+    void saveConfig(draft, 'forward-result', account);
   });
 
   byID('test-form').addEventListener('submit', async (event) => {
@@ -265,7 +320,7 @@ export function firstSetup(onSaved, onManagementError) {
     }
   });
 
-  return {open, reset};
+  return {open, reset, beginForwarding};
 }
 
 async function waitForReload(key, revision, signal) {
@@ -320,11 +375,13 @@ async function streamTest(key, model, input, signal) {
           throw new Error(typeof code === 'string' && /^[a-z0-9_]{1,80}$/i.test(code) ? `CPA 返回错误 ${code}。` : 'BPS 流返回错误。');
         }
         if (event.type === 'response.completed' && event.response?.status === 'completed') {
-          if (!text) {
+          if (!text.trim()) {
             const output = event.response.output?.flatMap((item) => item.type === 'message' ? item.content ?? [] : []) ?? [];
             const finalText = output.filter((part) => part.type === 'output_text').map((part) => part.text).join('');
-            feedback('test-output', finalText.slice(0, 1 << 20));
+            text = finalText.slice(0, 1 << 20);
+            feedback('test-output', text);
           }
+          if (!text.trim()) throw new Error('BPS 已完成，但没有返回非空文本。');
           return;
         }
       }
