@@ -30,38 +30,52 @@ type loginState struct {
 }
 
 type deviceReply struct {
-	DeviceCode      string    `json:"device_code"`
-	UserCode        string    `json:"user_code"`
-	VerificationURI string    `json:"verification_uri"`
-	ExpiresIn       int       `json:"expires_in"`
-	Interval        int       `json:"interval"`
-	Error           oauthCode `json:"error"`
+	DeviceCode      string `json:"device_code"`
+	UserCode        string `json:"user_code"`
+	VerificationURI string `json:"verification_uri"`
+	ExpiresIn       int    `json:"expires_in"`
+	Interval        int    `json:"interval"`
+	oauthFailure
 }
 
 type tokenReply struct {
-	Token     string    `json:"access_token"`
-	Type      string    `json:"token_type"`
-	ExpiresIn int       `json:"expires_in"`
-	Error     oauthCode `json:"error"`
+	Token     string `json:"access_token"`
+	Type      string `json:"token_type"`
+	ExpiresIn int    `json:"expires_in"`
+	oauthFailure
+	polling bool
 }
 
-// Some device-code servers wrap a machine-readable code in an error object.
-type oauthCode string
+type oauthFailure struct {
+	ErrorCode string          `json:"error_code"`
+	Code      string          `json:"code"`
+	Error     json.RawMessage `json:"error"`
+}
 
-func (code *oauthCode) UnmarshalJSON(raw []byte) error {
-	var value string
-	if json.Unmarshal(raw, &value) == nil {
-		*code = oauthCode(value)
-		return nil
+// The device service uses several envelopes for machine-readable errors.
+// Callers compare codes with known constants and never forward the raw value.
+func (failure oauthFailure) protocolCode() string {
+	if failure.ErrorCode != "" {
+		return failure.ErrorCode
 	}
 	var detail struct {
-		Code string `json:"code"`
+		ErrorCode string `json:"error_code"`
+		Code      string `json:"code"`
 	}
-	if err := json.Unmarshal(raw, &detail); err != nil {
-		return err
+	if json.Unmarshal(failure.Error, &detail) == nil {
+		if detail.ErrorCode != "" {
+			return detail.ErrorCode
+		}
+		if detail.Code != "" {
+			return detail.Code
+		}
 	}
-	*code = oauthCode(detail.Code)
-	return nil
+	if failure.Code != "" {
+		return failure.Code
+	}
+	var value string
+	_ = json.Unmarshal(failure.Error, &value)
+	return value
 }
 
 type introspectionReply struct {
@@ -279,10 +293,11 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 	if status == http.StatusTooManyRequests {
 		return managementError(429, "bps_device_rate_limited")
 	}
-	if resp.Error == "deviceauth_disabled" {
+	code := resp.protocolCode()
+	if code == "deviceauth_disabled" {
 		return managementError(403, "bps_device_authorization_disabled")
 	}
-	if err != nil || status != 200 || resp.DeviceCode == "" || resp.UserCode == "" ||
+	if err != nil || status != 200 || code != "" || resp.DeviceCode == "" || resp.UserCode == "" ||
 		!cfg.approvedVerificationURL(resp.VerificationURI) || resp.ExpiresIn < 1 || resp.ExpiresIn > 1800 ||
 		resp.Interval < 0 || resp.Interval > 300 || len(resp.UserCode) > 128 || len(resp.DeviceCode) > 4096 {
 		return managementError(502, "bps_device_authorization_failed")
@@ -324,7 +339,7 @@ func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client)
 		Code     string          `json:"user_code"`
 		AltCode  string          `json:"usercode"`
 		Interval json.RawMessage `json:"interval"`
-		Error    oauthCode       `json:"error"`
+		oauthFailure
 	}](ctx, client, cfg.deviceEndpoint, map[string]string{"client_id": cfg.clientID})
 	if prompt.Code == "" {
 		prompt.Code = prompt.AltCode
@@ -338,7 +353,7 @@ func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client)
 		interval = seconds
 	}
 	return deviceReply{DeviceCode: prompt.ID, UserCode: prompt.Code, VerificationURI: cfg.verifyURL,
-		ExpiresIn: 900, Interval: interval, Error: prompt.Error}, status, err
+		ExpiresIn: 900, Interval: interval, oauthFailure: prompt.oauthFailure}, status, err
 }
 
 func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.ManagementResponse {
@@ -364,24 +379,28 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 	defer cancel()
 	defer client.CloseIdleConnections()
 	token, status, err := cfg.exchangeDeviceCode(ctx, client, state)
-	if status == http.StatusTooManyRequests || token.Error == "slow_down" {
+	code := token.protocolCode()
+	if token.polling && (status == http.StatusTooManyRequests || code == "slow_down") {
 		state.interval = min(state.interval+5*time.Second, 300*time.Second)
 		now = time.Now()
 		state.nextPoll = now.Add(state.interval)
 		return pollPending(state, now)
 	}
-	if err != nil {
-		return managementError(502, "bps_token_request_failed")
-	}
-	if token.Error == "authorization_pending" || token.Error == "deviceauth_authorization_pending" {
+	if token.polling && (code == "authorization_pending" || code == "deviceauth_authorization_pending") {
 		now = time.Now()
 		state.nextPoll = now.Add(state.interval)
 		return pollPending(state, now)
 	}
 	delete(p.logins, handle)
-	if status != 200 || token.Error != "" {
-		if token.Error == "expired_token" {
+	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
+		return managementError(502, "bps_token_request_failed")
+	}
+	if status != 200 || code != "" {
+		if code == "expired_token" {
 			return managementError(403, "bps_device_session_expired")
+		}
+		if code == "deviceauth_disabled" {
+			return managementError(403, "bps_device_authorization_disabled")
 		}
 		return managementError(403, "bps_device_authorization_denied")
 	}
@@ -419,24 +438,26 @@ func pollPending(state *loginState, now time.Time) pluginapi.ManagementResponse 
 
 func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client, state *loginState) (tokenReply, int, error) {
 	if cfg.deviceFlow == "rfc8628" {
-		return formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
+		token, status, err := formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
 			"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
 			"client_id":  {cfg.clientID}, "device_code": {state.deviceCode},
 		})
+		token.polling = true
+		return token, status, err
 	}
 	grant, status, err := jsonRequest[struct {
-		Code      string    `json:"authorization_code"`
-		Verifier  string    `json:"code_verifier"`
-		Challenge string    `json:"code_challenge"`
-		Error     oauthCode `json:"error"`
+		Code      string `json:"authorization_code"`
+		Verifier  string `json:"code_verifier"`
+		Challenge string `json:"code_challenge"`
+		oauthFailure
 	}](ctx, client, cfg.devicePoll, map[string]string{
 		"client_id": cfg.clientID, "device_auth_id": state.deviceCode, "user_code": state.userCode,
 	})
-	if status != http.StatusOK || err != nil || grant.Error != "" {
-		return tokenReply{Error: grant.Error}, status, err
+	if status != http.StatusOK || err != nil || grant.protocolCode() != "" {
+		return tokenReply{oauthFailure: grant.oauthFailure, polling: true}, status, err
 	}
 	if grant.Code == "" || len(grant.Code) > 4096 || !validPKCE(grant.Verifier, grant.Challenge) {
-		return tokenReply{Error: "invalid_grant"}, http.StatusForbidden, nil
+		return tokenReply{oauthFailure: oauthFailure{Code: "invalid_grant"}}, http.StatusForbidden, nil
 	}
 	return formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
 		"grant_type": {"authorization_code"}, "code": {grant.Code}, "client_id": {cfg.clientID},

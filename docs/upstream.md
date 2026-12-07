@@ -28,6 +28,7 @@ CPA C ABI 版本为 1。SDK RPC schema 版本为 11，schema 6 起支持无 HTML
 | 设备码、轮询和浏览器确认 | `/api/accounts/deviceauth/usercode`、`/api/accounts/deviceauth/token`、`/api/accounts/deviceauth/authorize`。确认页使用 Client ID 查询参数 | 与获准客户端配套的实际端点 |
 | PKCE 回调和 Token 交换 | `/basispoints/deviceauth/callback` 和 `/oauth/token?unified=true`。轮询返回授权码、verifier、S256 challenge | 获准的回调和 Token 交换地址 |
 | JWT | 参考实现读取 `client_id`、账号、用户和 `exp` | 可作为本插件信任配置的 Issuer、Audience、JWKS，以及账号代表工作区时的签发方声明约定 |
+| BPS WSS | 参考项目记录 BPS WebSocket 传输，固定版本的模型兼容测试使用模拟服务 | 服务方确认与上述 OAuth 客户端、Audience 和获准模型配套的生成地址 |
 | 真实验收 | 本地 fixture 可验证协议和签名失败路径 | 获准的测试账号由用户亲自确认设备码，随后验证批准的 WSS 地址和模型能返回完整 SSE |
 
-仓库的内置模板保持未获准状态。默认选择逻辑通过本地签名 fixture 验证。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs)
+两个固定版本引用同一个 Excel 应用客户端标识。发布预设需获得本插件适用的服务方授权。内置模板保持未获准状态，默认选择逻辑通过含 OAuth 和 WSS 地址的本地签名 fixture 验证。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs) · [bps-local-public 设备码实现](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/internal/auth/device.go)

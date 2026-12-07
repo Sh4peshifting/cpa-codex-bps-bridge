@@ -72,8 +72,22 @@ func TestSetupPresetAndConfigRevision(t *testing.T) {
 		t.Fatalf("unapproved preset was automatically activated: %v", err)
 	}
 	presetData, _ = json.Marshal([]oauthPreset{{ID: "approved-fixture", Authorized: true, Default: true, Fields: fields}})
+	incompleteDefault, err := parseSettings(nil)
+	if err != nil || incompleteDefault.preset != "" || incompleteDefault.oauthReady() {
+		t.Fatalf("default without a WSS address was automatically activated: %v", err)
+	}
+	fields["bps-websocket-url"] = "wss://fixture.invalid/responses"
+	fields["bps-key-sha256"] = key.Digest
+	presetData, _ = json.Marshal([]oauthPreset{{ID: "approved-fixture", Authorized: true, Default: true, Fields: fields}})
+	withBundledKey, err := parseSettings(nil)
+	if err != nil || withBundledKey.preset != "" || withBundledKey.oauthReady() {
+		t.Fatalf("default with a bundled caller key was automatically activated: %v", err)
+	}
+	delete(fields, "bps-key-sha256")
+	presetData, _ = json.Marshal([]oauthPreset{{ID: "approved-fixture", Authorized: true, Default: true, Fields: fields}})
 	clean, err := parseSettings(nil)
-	if err != nil || clean.preset != "approved-fixture" || !clean.oauthReady() || clean.configured() || clean.enabled {
+	if err != nil || clean.preset != "approved-fixture" || !clean.oauthReady() || clean.configured() || clean.enabled ||
+		clean.websocket != "wss://fixture.invalid/responses" || clean.keyHash != "" || len(clean.models) != 0 {
 		t.Fatalf("approved default did not enable authorization alone: %v", err)
 	}
 	binding := credential{ClientID: clean.clientID, Audience: clean.audience, Issuer: clean.issuer, JWKS: clean.jwks, VerifyMode: "jwt"}
@@ -81,7 +95,7 @@ func TestSetupPresetAndConfigRevision(t *testing.T) {
 		t.Fatal("authorization-only binding is not ready to forward")
 	}
 	transfer := clean
-	transfer.keyHash, transfer.models, transfer.websocket = key.Digest, []string{"fixture"}, "wss://fixture.invalid/responses"
+	transfer.keyHash, transfer.models = key.Digest, []string{"fixture"}
 	if !transfer.sameOAuth(&clean) || !binding.matchesOAuth(&transfer) || binding.matchesSettings(&transfer) {
 		t.Fatal("forwarding config invalidated OAuth or enabled an unsealed binding")
 	}

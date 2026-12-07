@@ -75,6 +75,7 @@ def mock_bps(directory, *, signed=False):
     canceled = threading.Event()
     approved = threading.Event()
     rate_limited = threading.Event()
+    exchange_limited = threading.Event()
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     grant = secrets.token_urlsafe(24)
@@ -130,7 +131,7 @@ def mock_bps(directory, *, signed=False):
                 else:
                     assert fields == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
                     if signed and not approved.is_set():
-                        self.send_json({"error": "deviceauth_authorization_pending"}, 403)
+                        self.send_json({"error": {"error_code": "deviceauth_authorization_pending"}}, 403)
                         return
                     if signed and not rate_limited.is_set():
                         rate_limited.set()
@@ -145,6 +146,10 @@ def mock_bps(directory, *, signed=False):
                 assert form == {"grant_type": ["authorization_code"], "code": [grant],
                                 "client_id": [CLIENT_ID], "code_verifier": [verifier],
                                 "redirect_uri": [f"https://127.0.0.1:{self.server.server_port}/callback"]}
+                if signed and not exchange_limited.is_set():
+                    exchange_limited.set()
+                    self.send_json({"error_code": "slow_down"}, 429)
+                    return
                 issuer = f"https://127.0.0.1:{self.server.server_port}"
                 obj = {"access_token": access_token(issuer), "token_type": "Bearer", "expires_in": 60}
             elif self.path == "/introspect":

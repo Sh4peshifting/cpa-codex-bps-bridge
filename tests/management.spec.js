@@ -231,9 +231,10 @@ test('first-run setup in installed CPA validates JWT and streams through the rea
   expect(runtime.forwarding_missing).toEqual(['bps-key-sha256', 'bps-models', 'bps-websocket-url']);
 
   const account = page.getByRole('row').filter({hasText: 'active.json'});
-  const authorize = async () => {
+  const authorize = async ({beforeApproval} = {}) => {
     await account.getByRole('button', {name: '授权', exact: true}).click();
     await expect(page.getByRole('link', {name: '打开授权页面'})).toHaveAttribute('href', upstream + '/verify');
+    await beforeApproval?.();
     const opened = page.waitForEvent('popup');
     await page.getByRole('link', {name: '打开授权页面'}).click();
     const verification = await opened;
@@ -242,6 +243,13 @@ test('first-run setup in installed CPA validates JWT and streams through the rea
     await expect(verification.getByText('Test account authorized')).toBeVisible();
     await verification.close();
   };
+  await authorize({beforeApproval: async () => {
+    const poll = await page.waitForResponse((response) => response.url().endsWith(management + '/bps/poll'));
+    expect(poll.status()).toBe(200);
+    expect((await poll.json()).status).toBe('pending');
+  }});
+  await expect(page.locator('#message')).toContainText('无法从服务方取得 BPS 凭据', {timeout: 25_000});
+  await expect(account.getByText('未授权', {exact: true})).toBeVisible();
   for (const result of ['BPS 凭据验证失败', 'BPS 凭据验证失败', 'BPS 凭据已过期', '与选定的 Codex 文件不匹配']) {
     await authorize();
     await expect(page.locator('#message')).toContainText(result, {timeout: 20_000});

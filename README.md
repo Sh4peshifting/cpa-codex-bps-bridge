@@ -8,9 +8,11 @@ CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将
 2. 授权验证成功后，在「配置 BPS 转发」中生成并复制专用 CPA Key，选择获准模型。点击「保存并启用转发」。CPA 只保存 Key 的 SHA-256 摘要，并在热加载生效后启用选中账号。
 3. 用页面的「测试 BPS 调用」发出 SSE 请求。收到非空文本和成功完成事件后，页面显示测试完成。客户端也可通过原模型名和专用 Bearer Key 调用 `POST /v1/responses`。
 
-当前随安装包提供的是协议模板。开箱授权仍缺少本插件获准的客户端及端点、Issuer、Audience、JWKS 和真实上游验收。有获准参数的部署可在「高级设置 / 自定义 OAuth」保存授权配置，再从账号列表开始。 [参数来源与缺项](docs/upstream.md) · [运维说明](docs/operations.md)
+当前安装包尚无可用的真实默认预设。开箱授权需要服务方批准给本插件使用的 OAuth 客户端、配套端点、Issuer、Audience、JWKS、BPS WSS 地址，以及获准账号与模型的真实 SSE 验收。已有获准参数的部署可在「高级设置 / 自定义 OAuth」保存集成配置，再从账号列表开始。 [参数来源与缺项](docs/upstream.md) · [运维说明](docs/operations.md)
 
 当前支持 HTTP Responses 的流式 SSE、非流式 JSON、文本及函数结果的完整历史、instructions、reasoning effort 和单次客户端函数调用。支持请求 `include: ["reasoning.encrypted_content"]`，客户端仅在上游实际返回时收到该字段。托管工具、并行工具、图片、结构化输出、客户端 WebSocket 和跨请求引用会明确拒绝。 [架构](docs/architecture.md)
+
+真实默认预设验收通过后，再移植 Chat Completions、客户端 WebSocket 与历史展开、HTTPS 图片、`custom` 和命名空间工具、加密输入历史、`json_object` / `json_schema` 输出与本地校验、启动限速及握手重试、普通浏览器 OAuth。现有安装包与设备授权流程使用本地 OAuth/WSS fixture 验证，测试也覆盖普通 CPA Key 的原生 Codex 路由。 [验证记录](docs/verification.md)
 
 ## 构建
 

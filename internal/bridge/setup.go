@@ -56,7 +56,8 @@ func defaultPresetID() string {
 			continue
 		}
 		cfg, err := preset.defaults()
-		if err == nil && cfg.oauthReady() && cfg.verifyMode == "jwt" && cfg.deviceFlow == "bps-pkce" {
+		if err == nil && cfg.oauthReady() && cfg.verifyMode == "jwt" && cfg.deviceFlow == "bps-pkce" &&
+			cfg.websocket != "" && cfg.keyHash == "" && !cfg.enabled {
 			if id != "" {
 				return "" // An ambiguous default requires explicit selection.
 			}
