@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "lint": "node --check internal/bridge/web/session.js && node --check internal/bridge/web/setup.js && node --check internal/bridge/web/app.js && node --check tests/management.spec.js",
+    "lint": "node --check internal/bridge/web/session.js && node --check internal/bridge/web/setup.js && node --check internal/bridge/web/app.js && node --check internal/bridge/web/oauth-callback.js && node --check tests/management.spec.js",
     "test": "node --test tests/session.test.js",
     "test:browser": "playwright test --config tests/playwright.config.js"
   },

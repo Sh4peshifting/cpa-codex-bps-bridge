@@ -328,3 +328,47 @@ test('first-run setup in installed CPA validates JWT and streams through the rea
   await page.getByRole('button', {name: '发送 SSE 测试'}).click();
   await expect(page.locator('#test-result')).toContainText('测试失败。');
 });
+
+test('browser OAuth uses the registered CPA callback and binds a verified credential', async ({page, context, request}) => {
+  test.skip(process.env.CPA_TEST_BROWSER_OAUTH !== '1');
+  const origin = process.env.CPA_TEST_SETUP_ORIGIN;
+  const authDir = process.env.CPA_TEST_AUTH_DIR;
+  const redirect = base + resource.replace('/index.html', '/oauth-callback.html');
+  const headers = {Authorization: `Bearer ${key}`};
+  const options = {
+    'bps-client-id': 'client-fixture',
+    'bps-token-url': `${origin}/browser-token`,
+    'bps-verification-mode': 'introspection',
+    'bps-introspection-url': `${origin}/introspect`,
+    'bps-audience': 'audience-fixture',
+    'bps-browser-authorize-url': `${origin}/authorize`,
+    'bps-browser-redirect-url': redirect,
+  };
+  const saved = await request.patch(base + management + '/config', {headers, data: options});
+  expect(saved.ok()).toBeTruthy();
+  await expect.poll(async () => (await (await request.get(base + management + '/accounts', {headers})).json()).bps_browser_ready).toBe(true);
+  const data = await (await request.get(base + management + '/accounts', {headers})).json();
+  expect(data.bps_device_ready).toBe(false);
+  const authIndex = data.accounts[0].auth_index;
+
+  await login(page);
+  await page.getByRole('button', {name: '浏览器授权', exact: true}).click();
+  const authorize = page.getByRole('link', {name: '打开浏览器授权页面'});
+  await expect(authorize).toBeVisible();
+  const state = new URL(await authorize.getAttribute('href')).searchParams.get('state');
+  const finish = (login) => request.post(base + management + '/bps/browser/finish',
+    {headers, data: {auth_index: authIndex, login, code: 'wrong-fixture-code'}});
+  expect((await finish('wrong-state')).status()).toBe(404);
+  expect(readdirSync(authDir).filter((name) => name.startsWith('cpa-bps-'))).toEqual([]);
+  const [service] = await Promise.all([context.waitForEvent('page'), authorize.click()]);
+  await service.getByRole('link', {name: 'Confirm browser authorization'}).click();
+  await expect(service.getByRole('status')).toContainText('服务方已返回授权结果');
+  await expect(service).toHaveURL(redirect);
+  await expect(page.getByRole('button', {name: '生成专用 CPA Key', exact: true})).toBeVisible();
+  await expect.poll(() => readdirSync(authDir).filter((name) => name.startsWith('cpa-bps-')).length).toBe(1);
+  const filename = readdirSync(authDir).find((name) => name.startsWith('cpa-bps-'));
+  const savedAuth = JSON.parse(readFileSync(join(authDir, filename), 'utf-8'));
+  expect(savedAuth.identity).toMatchObject({account_id: 'account-fixture', user_id: 'user-fixture', workspace_id: 'workspace-fixture'});
+  expect(savedAuth.disabled).toBe(true);
+  expect((await finish(state)).status()).toBe(404);
+});

@@ -7,6 +7,8 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,10 +39,11 @@ type streamMessage struct {
 }
 
 type generation struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	conn      *websocket.Conn
-	functions map[string]bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	conn       *websocket.Conn
+	functions  map[string]string
+	structured *structuredOutput
 }
 
 func (cfg *settings) proxyForAccount(accountProxy string) string {
@@ -125,6 +128,9 @@ func (p *Plugin) execute(req executorRequest) []byte {
 	if failure != nil {
 		return executorError(failure.HTTPStatus, failure.Code, failure.Message)
 	}
+	if req.SourceFormat == chat {
+		response, _ = json.Marshal(map[string]any{"type": "response.completed", "response": json.RawMessage(response)})
+	}
 	return success(pluginapi.ExecutorResponse{Payload: response, Headers: http.Header{"Content-Type": {"application/json"}}})
 }
 
@@ -140,7 +146,7 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 	if !ok {
 		model = req.Model
 	}
-	if req.SourceFormat != responses || !cfg.hasModel(model) || req.Alt != "" {
+	if (req.SourceFormat != responses && req.SourceFormat != chat) || !cfg.hasModel(model) || req.Alt != "" {
 		return failure(400, "bps_unsupported", "this BPS model or operation is unavailable")
 	}
 	requestID, _ := req.Metadata["request_id"].(string)
@@ -159,9 +165,21 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 	if len(raw) == 0 {
 		raw = req.Payload
 	}
+	if req.SourceFormat == chat {
+		raw, err = chatToResponses(raw)
+		if err != nil {
+			return failure(400, "bps_unsupported_request", err.Error())
+		}
+	}
 	frame, err := prepareFrame(raw, model)
 	if err != nil {
 		return failure(400, "bps_unsupported_request", err.Error())
+	}
+	session, _ := req.Metadata["execution_session_id"].(string)
+	if session != "" || websocketUpgrade(req.Headers) {
+		if !p.sockets.bind(req.Headers.Get("Sec-WebSocket-Key"), cfg.keyHash, session, cred, time.Now()) {
+			return failure(409, "bps_websocket_account_changed", "BPS WebSocket session expired or its authorized account changed; start a new connection")
+		}
 	}
 	if _, exists := p.dispatched.Load(requestID); exists {
 		return failure(409, "bps_replay_blocked", "this BPS request has already been dispatched")
@@ -179,13 +197,13 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 		cancel()
 		return failure(400, "bps_proxy", "invalid BPS proxy or TLS configuration")
 	}
-	client.CloseIdleConnections()
+	defer client.CloseIdleConnections()
 	headers := http.Header{
 		"Authorization":      {"Bearer " + cred.Token},
 		"Chatgpt-Account-Id": {cred.Identity.Account},
 		"User-Agent":         {"CPA-Codex-BPS-Bridge/" + p.version},
 	}
-	conn, status, err := websocket.Dial(ctx, cfg.websocket, &websocket.DialOptions{
+	conn, status, err := p.dialGeneration(ctx, cfg.websocket, &websocket.DialOptions{
 		HTTPClient: client, HTTPHeader: headers, Subprotocols: []string{"responses"},
 		CompressionMode: websocket.CompressionDisabled,
 	})
@@ -197,7 +215,7 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 				httpStatus = status.StatusCode
 			}
 		}
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
 			httpStatus = 504
 		}
 		cancel()
@@ -216,7 +234,41 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 		cancel()
 		return failure(502, "bps_send_failed", "BPS request delivery failed")
 	}
-	return &generation{ctx: ctx, cancel: cancel, conn: conn, functions: frame.functions}, nil
+	return &generation{ctx: ctx, cancel: cancel, conn: conn, functions: frame.functions, structured: frame.structured}, nil
+}
+
+func (p *Plugin) dialGeneration(ctx context.Context, address string, opts *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
+	var status *http.Response
+	delays := [...]time.Duration{150 * time.Millisecond, 400 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
+		if err := p.starts.Wait(ctx); err != nil {
+			if ctx.Err() == nil {
+				err = context.DeadlineExceeded
+			}
+			return nil, status, err
+		}
+		conn, reply, err := websocket.Dial(ctx, address, opts)
+		if err == nil || attempt == len(delays) || !retryHandshake(reply, err) {
+			return conn, reply, err
+		}
+		status = reply
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, status, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func retryHandshake(reply *http.Response, err error) bool {
+	if reply != nil {
+		return reply.StatusCode == 502 || reply.StatusCode == 503 || reply.StatusCode == 504
+	}
+	var network net.Error
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		(errors.As(err, &network) && network.Timeout())
 }
 
 func (p *Plugin) clearDispatch(requestID string) {
@@ -242,6 +294,14 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 	}
 	total, sequence := 0, 0
 	relay := functionRelay{allowed: g.functions}
+	deliver := emit
+	var buffered [][]byte
+	if g.structured != nil {
+		emit = func(payload []byte) error {
+			buffered = append(buffered, bytes.Clone(payload))
+			return nil
+		}
+	}
 	errDelivery := errors.New("BPS event could not be delivered")
 	send := func(event map[string]any) error {
 		event["sequence_number"] = sequence
@@ -300,6 +360,9 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 				return fail(502, "bps_invalid_terminal", errTerminal.Error())
 			}
 			event.Response = response
+			if g.structured != nil && !g.structured.validate(response, buffered) {
+				return fail(502, "bps_invalid_structured_output", "BPS completion did not match the requested JSON format")
+			}
 		case "response.created", "response.in_progress":
 			var initial struct {
 				Output []json.RawMessage `json:"output"`
@@ -367,6 +430,11 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 			return fail(502, "bps_stream_delivery", "BPS event could not be delivered")
 		}
 		if event.Type == "response.completed" {
+			for _, payload := range buffered {
+				if deliver(payload) != nil {
+					return fail(502, "bps_stream_delivery", errDelivery.Error())
+				}
+			}
 			return event.Response, nil
 		}
 	}

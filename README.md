@@ -1,6 +1,6 @@
 # CPA Codex BPS Bridge
 
-CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将 HTTP Responses 请求送到独立 BPS Provider，客户端保留原来的 Codex 模型名。普通 CPA Key 使用原生路由。BPS 账号由 CPA 在独立凭据池中调度。
+CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将 Responses 和 Chat Completions 请求送到独立 BPS Provider，客户端保留原来的 Codex 模型名。普通 CPA Key 使用原生路由。BPS 账号由 CPA 在独立凭据池中调度。
 
 ## 配置与使用
 
@@ -10,9 +10,20 @@ CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将
 
 新安装自动使用内置的 **Codex-Manager / BPS 默认配置**。它通过固定的 HTTPS 端点交换设备码 Token，按 Codex-Manager 的规则比对客户端、账号、可用的用户身份及有效期。默认流程无需填写 OAuth、Issuer、Audience、JWKS 或 WSS。已有自定义签名 JWT 或 Introspection 配置可继续使用。 [配置来源](docs/upstream.md) · [运维说明](docs/operations.md)
 
-当前支持 HTTP Responses 的流式 SSE、非流式 JSON、文本及函数结果的完整历史、instructions、reasoning effort 和单次客户端函数调用。支持请求 `include: ["reasoning.encrypted_content"]`，客户端仅在上游实际返回时收到该字段。托管工具、并行工具、图片、结构化输出、客户端 WebSocket 和跨请求引用会明确拒绝。 [架构](docs/architecture.md)
+## 客户端兼容性
 
-真实默认预设验收通过后，再移植 Chat Completions、客户端 WebSocket 与历史展开、HTTPS 图片、`custom` 和命名空间工具、加密输入历史、`json_object` / `json_schema` 输出与本地校验、启动限速及握手重试、普通浏览器 OAuth。现有安装包与设备授权流程使用本地 OAuth/WSS fixture 验证，测试也覆盖普通 CPA Key 的原生 Codex 路由。 [验证记录](docs/verification.md)
+| 入口 | 支持范围 |
+| --- | --- |
+| `POST /v1/responses` | SSE 和非流式 JSON。支持完整消息历史、HTTPS 图片 URL、`reasoning_effort`、客户端函数、`custom` 和命名空间工具。每轮最多发出一个客户端工具调用。 |
+| `GET /v1/responses`（WebSocket） | 复用 CPA 的 Responses WebSocket。CPA 在同一连接内展开 `previous_response_id`，插件将展开后的历史发给 BPS。 |
+| `POST /v1/chat/completions` | 流式与非流式文本、HTTPS 图片、串行客户端函数及函数结果。复用 CPA 的 Codex 到 Chat 响应转换。 |
+| 结构化输出 | Responses 的 `text.format` 和 Chat 的 `response_format` 支持 `json_object` 和 `json_schema`。插件先缓冲事件，等完整结果通过本地校验后再发送。不能与本轮工具调用组合。 |
+
+`include: ["reasoning.encrypted_content"]` 返回上游实际提供的加密内容。后续请求可原样传回带 `encrypted_content` 的 `reasoning` 项。图片由上游读取 HTTPS 地址。HTTP 续接 ID、跨连接引用、图片内联数据、文件 ID、并行工具和托管工具不受支持。 [架构与协议](docs/architecture.md)
+
+自定义 OAuth 也可使用普通浏览器授权。先为自己的 OAuth 客户端注册 CPA 的同源 HTTPS 回调，随后在高级设置填写授权端点和回调地址。默认配置继续提供设备码授权。 [浏览器授权配置](docs/operations.md#浏览器授权)
+
+Linux amd64 上使用 CPA v8.1.15、实际安装包和本地 OAuth/WSS 服务验证了上述流程。普通 CPA Key 的同名模型请求仍走原生 Codex。真实 BPS 未参与测试。 [验证记录](docs/verification.md)
 
 ## 构建
 

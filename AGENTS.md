@@ -49,6 +49,7 @@
 
 - 将协议转换、上游传输、会话状态、认证存储、插件 ABI 适配、管理接口和前端分别组织成可测试模块，优先保持 Go 为后端主语言。
 - 首版验证 HTTP Responses 流式和非流式处理、SSE 事件、完整历史、instructions、原模型名、reasoning effort、结束/错误、取消及资源清理。客户端函数调用和文本结果使用已声明的函数与完整历史，须覆盖两轮转换。函数由客户端执行。高级能力通过各自的协议测试后开放。
+- Responses WebSocket 由 CPA 展开连接内历史，Chat Completions 复用 CPA 的 Codex 响应转换。专用 Key 的两种入口均经过独立 BPS Provider。普通浏览器授权使用自定义客户端注册的 CPA 同源 HTTPS 回调。
 - 非流式 JSON、Responses WebSocket、结构化输出、图片、并行工具、`previous_response_id`、`item_reference`、用量和扩展字段逐项验证；能正确实现才声明支持，否则返回明确的不支持错误并记录兼容矩阵。不可丢失用户输入、将不支持能力静默降级或伪造 SSE 终止事件。
 - 网络异常、连接中断、客户端断开、上游错误、空响应、超时和并发请求均需有界处理。请求/会话不能串账号；不得泄漏 goroutine、WebSocket、流句柄或敏感上下文。使用合理的消息大小限制、超时和退避，遵守上游限制。
 

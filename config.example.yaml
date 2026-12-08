@@ -23,6 +23,9 @@ plugins:
       # bps-proxy-url: "direct" # fallback when the linked Codex file has no proxy_url
       # bps-ca-file: "/path/to/approved-private-ca.pem"
       # bps-device-url: "https://auth.example.invalid/device"
+      # Optional browser OAuth for a custom registered client.
+      # bps-browser-authorize-url: "https://auth.example.invalid/oauth/authorize"
+      # bps-browser-redirect-url: "https://cpa.example.invalid/v0/resource/plugins/cpa-codex-bps-bridge/oauth-callback.html"
       # bps-token-url: "https://auth.example.invalid/token"
       # bps-verification-mode: "jwt" # or "introspection" (the legacy default)
       # bps-oauth-issuer: "https://auth.example.invalid" # required for JWT

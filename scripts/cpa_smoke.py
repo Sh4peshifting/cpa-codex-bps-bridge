@@ -2,6 +2,7 @@
 """Exercise the plugin in a real CPA process, with only synthetic local accounts."""
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -13,6 +14,8 @@ from urllib.parse import urlsplit
 import secrets
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -28,7 +31,7 @@ RESOURCE = f"/v0/resource/plugins/{PLUGIN}/index.html"
 CPA_RELEASE = "8.1.15"
 
 
-def request(base, path, *, key=None, method="GET", body=None):
+def request(base, path, *, key=None, method="GET", body=None, tls_cafile=None):
     headers = {"Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -38,7 +41,8 @@ def request(base, path, *, key=None, method="GET", body=None):
         data = json.dumps(body).encode()
     req = urllib.request.Request(base + path, headers=headers, method=method, data=data)
     try:
-        response = urllib.request.urlopen(req, timeout=4)
+        context = ssl.create_default_context(cafile=str(tls_cafile)) if tls_cafile else None
+        response = urllib.request.urlopen(req, timeout=4, context=context)
     except urllib.error.HTTPError as error:
         response = error
     with response:
@@ -106,7 +110,7 @@ def mock_codex():
 
 
 @contextlib.contextmanager
-def running_cpa(binary, plugins, panel=None, *, setup_ca=None, version="", use_bundled_oauth=False):
+def running_cpa(binary, plugins, panel=None, *, setup_ca=None, version="", use_bundled_oauth=False, tls_cert=None):
     with tempfile.TemporaryDirectory(prefix="cpa-bps-host-") as temp, mock_codex() as upstream:
         upstream_url, upstream_key, handled = upstream
         root = Path(temp)
@@ -136,6 +140,9 @@ remote-management:
   secret-key: {json.dumps(key)}
   disable-auto-update-panel: true
 logging-to-file: false
+routing:
+  cooldown:
+    transient-error-cooldown-seconds: -1
 proxy-url: http://127.0.0.1:1
 codex-api-key:
   - api-key: {json.dumps(upstream_key)}
@@ -167,7 +174,11 @@ plugins:
         source-url: https://fixture.example.invalid/registry.json
       local-option: preserve-me
 """)
-        base = f"http://127.0.0.1:{port}"
+        if tls_cert:
+            with config.open("a", encoding="utf-8") as file:
+                file.write(f"tls:\n  enable: true\n  cert: {json.dumps(str(tls_cert))}\n"
+                           f"  key: {json.dumps(str(tls_cert.with_suffix('.key')))}\n")
+        base = f"{'https' if tls_cert else 'http'}://127.0.0.1:{port}"
         env = dict(os.environ)
         for name in ("MANAGEMENT_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "MANAGEMENT_STATIC_PATH",
                      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
@@ -187,7 +198,7 @@ plugins:
             try:
                 def ready():
                     assert process.poll() is None, "CPA exited during startup"
-                    status, _, headers = request(base, "/v8/management/server/server-id", key=key)
+                    status, _, headers = request(base, "/v8/management/server/server-id", key=key, tls_cafile=tls_cert)
                     assert status == 200 and headers.get("X-CPA-VERSION") == CPA_RELEASE
                     assert "file watcher started" in log_path.read_text(encoding="utf-8", errors="replace")
                 eventually(ready)
@@ -300,6 +311,115 @@ def verify_plugin(base, key, app_key, auths, handled, version):
 
 
 
+def verify_client_websocket(base, key):
+    address = urlsplit(base)
+    with socket.create_connection((address.hostname, address.port), timeout=10) as client, client.makefile("rb") as wire:
+        challenge = base64.b64encode(secrets.token_bytes(16)).decode()
+        client.sendall((f"GET /v1/responses HTTP/1.1\r\nHost: {address.netloc}\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                        f"Sec-WebSocket-Key: {challenge}\r\nAuthorization: Bearer {key}\r\n\r\n").encode())
+        status = wire.readline()
+        assert status.startswith(b"HTTP/1.1 101 "), status
+        while (header := wire.readline()) != b"\r\n":
+            assert header, "WebSocket upgrade ended before the headers"
+
+        def turn(payload):
+            encoded = json.dumps(payload).encode()
+            size = (bytes([0x80 | len(encoded)]) if len(encoded) < 126
+                    else b"\xfe" + struct.pack(">H", len(encoded)))
+            mask = secrets.token_bytes(4)
+            client.sendall(b"\x81" + size + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(encoded)))
+            text = []
+            for _ in range(20):
+                frame = wire.read(2)
+                assert len(frame) == 2 and frame[0] == 0x81 and not frame[1] & 0x80, frame
+                length = frame[1]
+                if length == 126:
+                    length = struct.unpack(">H", wire.read(2))[0]
+                elif length == 127:
+                    length = struct.unpack(">Q", wire.read(8))[0]
+                event = json.loads(wire.read(length))
+                assert event["type"] != "error", event
+                if event["type"] == "response.output_text.delta":
+                    text.append(event["delta"])
+                if event["type"] == "response.completed":
+                    assert "".join(text) == "bps-stream-fixture", event
+                    return event["response"]["id"]
+            raise AssertionError("Responses WebSocket never completed")
+
+        first = turn({"type": "response.create", "model": "fixture", "include": ["reasoning.encrypted_content"],
+                      "input": [{"type": "message", "role": "user", "content": "websocket first turn"}]})
+        turn({"type": "response.create", "previous_response_id": first,
+              "input": [{"type": "message", "role": "user", "content": "websocket continuation"}]})
+
+
+def verify_compatibility(base, bps_key, app_key, upstream_frames):
+    def post(path, body, key=bps_key):
+        return request(base, path, key=key, method="POST", body={"model": "fixture", **body})
+
+    path = "/v1/chat/completions"
+    chat = {"messages": [{"role": "user", "content": "chat fixture"}]}
+    status, body, _ = post(path, chat)
+    assert status == 200 and body["object"] == "chat.completion" and body["model"] == "fixture", (status, body)
+    assert body["choices"][0]["message"]["content"] == "bps-stream-fixture", body
+    status, body, _ = post(path, {**chat, "stream": True})
+    assert status == 200 and b"chat.completion.chunk" in body and b"bps-stream-fixture" in body, (status, body)
+    assert b'"finish_reason":"stop"' in body and b"data: [DONE]" in body and b"resp_bps_fixture" in body, body
+    native_count = len(upstream_frames)
+    status, body, _ = post(path, {**chat, "stream": True}, app_key)
+    assert status == 200 and b"native-stream-fixture" in body and len(upstream_frames) == native_count, (status, body)
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    messages = [{"role": "user", "content": "function fixture"}]
+    status, body, _ = post(path, {"messages": messages, "tools": tools})
+    assert status == 200 and body["choices"][0]["finish_reason"] == "tool_calls", (status, body)
+    [call] = body["choices"][0]["message"]["tool_calls"]
+    assert call["id"] == "call_fixture" and call["function"]["name"] == "lookup", call
+    status, body, _ = post(path, {"messages": [*messages, {"role": "assistant", "tool_calls": [call]},
+                                              {"role": "tool", "tool_call_id": call["id"], "content": "lookup result"}],
+                                   "tools": tools})
+    assert status == 200 and body["choices"][0]["message"]["content"] == "used lookup result", (status, body)
+
+    image = {"url": "https://images.example/fixture.png", "detail": "high"}
+    status, body, _ = post(path, {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "image fixture"}, {"type": "image_url", "image_url": image}]}]})
+    assert status == 200, (status, body)
+
+    path = "/v1/responses"
+    status, body, _ = post(path, {"input": "reasoning fixture", "include": ["reasoning.encrypted_content"]})
+    assert status == 200 and body["output"][0]["encrypted_content"] == "opaque-fixture", (status, body)
+    status, replayed, _ = post(path, {"input": [body["output"][0], {"role": "user", "content": "encrypted history fixture"}]})
+    assert status == 200 and replayed["status"] == "completed", (status, replayed)
+
+    for kind, prompt in (("custom", "custom tool fixture"), ("function", "namespace fixture")):
+        tools = [{"type": "namespace", "name": "demo", "tools": [{"type": kind, "name": "lookup"}]}]
+        status, stream, _ = post(path, {"input": prompt, "tools": tools, "stream": True})
+        assert status == 200 and b"run_officejs" not in stream, (status, stream)
+        events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith(b"data: {")]
+        call = events[-1]["response"]["output"][0]
+        assert call["namespace"] == "demo" and call["name"] == "lookup", events
+        if kind == "custom":
+            assert call["type"] == "custom_tool_call" and call["input"] == "line one\nline two", events
+            assert events[1]["type"] == "response.custom_tool_call_input.delta", events
+        else:
+            assert call["type"] == "function_call" and json.loads(call["arguments"]) == {"key": "example"}, events
+        result = {"type": call["type"] + "_output", "call_id": call["call_id"], "output": "tool result"}
+        status, body, _ = post(path, {"input": [{"role": "user", "content": prompt}, call, result], "tools": tools})
+        assert status == 200 and body["status"] == "completed", (status, body)
+
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+    fmt = {"format": {"type": "json_schema", "name": "result", "schema": schema, "strict": True}}
+    status, body, _ = post(path, {"input": "valid json fixture", "text": fmt, "stream": True})
+    assert status == 200 and b"response.completed" in body, (status, body)
+    status, body, _ = post(path, {"input": "invalid json fixture", "text": fmt})
+    assert status == 502 and "requested JSON format" in str(body), (status, body)
+    status, body, _ = post(path, {"input": "different json fixture", "text": fmt, "stream": True})
+    assert status == 502 and "output_text.delta" not in str(body), (status, body)
+    status, body, _ = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "valid json fixture"}],
+                                                  "response_format": {"type": "json_object"}})
+    assert status == 200 and json.loads(body["choices"][0]["message"]["content"]) == {"ok": True}, (status, body)
+    verify_client_websocket(base, bps_key)
+
+
 def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch, tls_cert, canceled, auths):
     bps_key = secrets.token_urlsafe(32)
     config = {
@@ -402,6 +522,7 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
     status, _, _ = request(base, "/v1/responses", key=bps_key, method="POST",
                            body={**functions, "stream": False, "input": "invalid function fixture"})
     assert status == 502, status
+    verify_compatibility(base, bps_key, app_key, upstream_frames)
     assert auth("toggle", enabled=False)[0] == 200
     (auths / "active.json").unlink()
 
@@ -412,7 +533,7 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
         entry = json.loads(credential_path.read_text(encoding="utf-8"))
         assert entry["disabled"] and not entry.get("access_token")
     eventually(credential_cleared)
-    print("CPA dedicated Key, PKCE, identity binding, mock BPS SSE, function round trip and credential cleanup verified")
+    print("CPA dedicated Key, PKCE, mock BPS SSE, Chat, Responses WebSocket replay, tools, images, structured output and cleanup verified")
 
 
 def main():
@@ -456,6 +577,13 @@ def main():
                 subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser", "--", "--grep", "first-run setup"],
                                env=env, check=True)
                 assert handled and len(frames) >= 3
+        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, _, _, tls_cert, _):
+            with running_cpa(args.cpa, args.plugins, setup_ca=tls_cert, version=args.version, tls_cert=tls_cert) as (base, key, _, auths, _):
+                env = {**os.environ, "CPA_TEST_BASE": base, "CPA_TEST_MANAGEMENT_KEY": key,
+                       "CPA_TEST_SETUP_ORIGIN": f"https://{origin}", "CPA_TEST_AUTH_DIR": str(auths),
+                       "CPA_TEST_BROWSER_OAUTH": "1"}
+                subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser", "--", "--grep", "browser OAuth"],
+                               env=env, check=True)
     print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
 
 

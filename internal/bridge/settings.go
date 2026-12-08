@@ -14,28 +14,30 @@ import (
 var modelName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
 type settings struct {
-	pageSize       int
-	enabled        bool
-	keyHash        string
-	models         []string
-	websocket      string
-	deviceEndpoint string
-	tokenEndpoint  string
-	devicePoll     string
-	verifyURL      string
-	redirectURL    string
-	fallbackProxy  string
-	caFile         string
-	introspect     string
-	verifyMode     string
-	issuer         string
-	jwks           string
-	workspaceClaim string
-	deviceFlow     string
-	preset         string
-	clientID       string
-	audience       string
-	timeoutSeconds int
+	pageSize         int
+	enabled          bool
+	keyHash          string
+	models           []string
+	websocket        string
+	deviceEndpoint   string
+	tokenEndpoint    string
+	devicePoll       string
+	verifyURL        string
+	redirectURL      string
+	browserAuthorize string
+	browserRedirect  string
+	fallbackProxy    string
+	caFile           string
+	introspect       string
+	verifyMode       string
+	issuer           string
+	jwks             string
+	workspaceClaim   string
+	deviceFlow       string
+	preset           string
+	clientID         string
+	audience         string
+	timeoutSeconds   int
 }
 
 func (cfg *settings) hasModel(name string) bool { return slices.Contains(cfg.models, name) }
@@ -45,6 +47,14 @@ func (cfg *settings) configured() bool {
 }
 
 func (cfg *settings) oauthReady() bool { return len(cfg.oauthMissing()) == 0 }
+
+func (cfg *settings) deviceReady() bool {
+	return cfg.oauthReady() && len(cfg.deviceMissing()) == 0
+}
+
+func (cfg *settings) browserReady() bool {
+	return cfg.browserAuthorize != "" && cfg.browserRedirect != "" && cfg.oauthReady()
+}
 
 func (cfg *settings) sameOAuth(other *settings) bool {
 	return cfg.deviceFlow == other.deviceFlow && cfg.deviceEndpoint == other.deviceEndpoint &&
@@ -141,6 +151,8 @@ func parseSettings(raw []byte) (settings, error) {
 		{"bps-device-poll-url", &cfg.devicePoll, "https"},
 		{"bps-device-verification-url", &cfg.verifyURL, ""},
 		{"bps-oauth-redirect-url", &cfg.redirectURL, "https"},
+		{"bps-browser-authorize-url", &cfg.browserAuthorize, "https"},
+		{"bps-browser-redirect-url", &cfg.browserRedirect, "https"},
 		{"bps-proxy-url", &cfg.fallbackProxy, ""},
 		{"bps-ca-file", &cfg.caFile, ""},
 		{"bps-client-id", &cfg.clientID, ""},
@@ -160,6 +172,15 @@ func parseSettings(raw []byte) (settings, error) {
 	}
 	if cfg.verifyURL != "" && !safeVerificationURL(cfg.verifyURL) {
 		return cfg, errors.New("bps-device-verification-url must be an HTTPS URL")
+	}
+	if (cfg.browserAuthorize == "") != (cfg.browserRedirect == "") {
+		return cfg, errors.New("BPS browser OAuth requires both bps-browser-authorize-url and bps-browser-redirect-url")
+	}
+	if cfg.browserRedirect != "" {
+		redirect, _ := url.Parse(cfg.browserRedirect)
+		if redirect.EscapedPath() != resource+"/oauth-callback.html" {
+			return cfg, errors.New("bps-browser-redirect-url must use the plugin's /oauth-callback.html resource path")
+		}
 	}
 	cfg.verifyURL = preset.verificationURL(cfg.verifyURL, cfg.clientID)
 	if cfg.deviceFlow == "" {
@@ -202,6 +223,9 @@ func parseSettings(raw []byte) (settings, error) {
 	}
 	if cfg.enabled && !cfg.configured() {
 		return cfg, errors.New("BPS activation requires OAuth, a dedicated key digest, models and a WebSocket address")
+	}
+	if cfg.browserAuthorize != "" && cfg.verifyMode == codexManagerMode {
+		return cfg, errors.New("BPS browser OAuth requires a custom client with JWT or Introspection verification")
 	}
 	return cfg, nil
 }

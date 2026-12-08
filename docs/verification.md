@@ -11,7 +11,11 @@
 | CPA no-plugin 及其他版本 | 需要支持 C ABI 1 和 RPC schema 11 的宿主。正式支持的版本和平台以本阶段 CI 范围为准。 |
 | 真实 BPS 与 Cloudflare Access | 使用本地 TLS、模拟 OAuth 与 BPS WebSocket。浏览器模拟 Access 登录页、HttpOnly 会话和跨源跳转。真实上游验证待服务方授权。 |
 
-当前桥接支持 HTTP Responses SSE、非流式 JSON、instructions、完整历史、指定 reasoning effort 及单次客户端函数调用。客户端 WebSocket、图片、结构化输出、并行和托管工具、`previous_response_id` 和 `item_reference` 会明确拒绝。测试覆盖 PKCE、身份不一致、普通/专用 Key 同名模型选路、BPS 缺凭据停止、模型列表、函数转换、下一轮文本结果回传、未声明函数拒绝、客户端断开后的取消、绑定停用和原账号删除清理。转发经过 TLS，本地测试使用独立的临时 CA。
+第二阶段在 Linux amd64 使用官方 CPA 动态宿主、商店 SDK 安装包和本地 OAuth/WSS 服务验证。协议测试覆盖 HTTP Responses SSE 与 JSON、Responses WebSocket 两轮历史展开、Chat Completions 流式与非流式、函数调用及结果、专用与普通 Key 同名模型隔离、HTTPS 图片、上游加密 reasoning 回传与重发、串行 Custom 和命名空间工具、结构化输出成功与失败、断开取消及凭据清理。Go 测试另覆盖 WebSocket 拒绝更换已绑定账号、本地 JSON Schema 引用、外部引用拒绝、结构化 SSE 一致性、启动限速截止时间、502/503/504 类握手重试，以及 401 和 429 直接结束。
+
+浏览器 OAuth 用真实 CPA HTTPS 回调和本地授权服务验证。测试覆盖错误 state 拒绝、S256 PKCE、同源回调、已绑定凭据默认停用，以及拒绝重复交换。默认预设继续走设备码。此轮在 Linux amd64 验证了新增功能，其他平台沿用上表对应的既有安装和加载记录。
+
+另在官方宿主开启一个 Responses WebSocket 会话，完成首轮后停用原 BPS 凭据并启用第二个。普通转发成功使用第二个凭据，先前会话的续接收到 409，上游未收到该轮历史。
 
 首次设置浏览器测试通过商店 SDK 安装包启动真实 CPA。先在高级设置填写授权 fixture，在专用 Key、模型、WSS 地址和转发开关均未设置时取得设备码。模拟服务方确认后，测试保存原凭据并在页面生成 Key、选择模型、启用转发，随后调用真实的 CPA `/v1/responses`。本地 RSA JWKS 覆盖错误签名、错误受众、过期和工作区不匹配。也验证浏览器读取轮询限速、配置热加载拒绝及重试、商店元数据保留、普通 Key 原生路由、非空 SSE 成功条件，以及重开页面输入已有专用 Key。
 
@@ -19,7 +23,7 @@
 
 设备码兼容测试覆盖顶层和嵌套的错误码。浏览器测试确认授权确认前进入等待、轮询收到限速时退避，以及 PKCE Token 交换收到限速后终止当前设备会话。账户可重新开始授权。
 
-HTTP Responses 接受 `include: ["reasoning.encrypted_content"]`。底层 BPS 请求保持原帧格式。若上游的 reasoning 项带 `encrypted_content`，客户端收到原字段及其值。上游未提供时不会生成该字段。当前完整输入历史仍限于受支持的消息和函数项。CPA v8.1.15 的原生 Chat Completions 转换以 `codex` 方言为目标，默认加入并行工具等字段。本插件的 `openai-response` 执行器尚未验证通过该方言的双向转换，专用 Key 仍使用 HTTP Responses。
+真实 BPS 设备授权、生成和浏览器客户端注册均未实测。HTTP 续接 ID、跨连接引用、托管和并行工具、内联图片、文件 ID 与 Token 自动刷新仍未开放。 [客户端兼容范围](../README.md#客户端兼容性)
 
 ## 本地运行
 

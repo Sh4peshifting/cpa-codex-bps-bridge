@@ -64,6 +64,9 @@ func (cred credential) matchesOAuth(cfg *settings) bool {
 	if cred.VerifyMode == codexManagerMode {
 		return cred.TokenEndpoint == cfg.tokenEndpoint
 	}
+	if cred.TokenEndpoint != "" && cred.TokenEndpoint != cfg.tokenEndpoint {
+		return false
+	}
 	return cred.Audience == cfg.audience && cred.Issuer == cfg.issuer &&
 		(cred.VerifyMode == "jwt" && cred.JWKS == cfg.jwks && cred.WorkspaceClaim == cfg.workspaceClaim ||
 			cred.VerifyMode == "introspection" && cred.Introspection == cfg.introspect)

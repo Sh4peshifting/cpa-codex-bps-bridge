@@ -29,13 +29,15 @@ type accountBPS struct {
 }
 
 type accountPage struct {
-	Accounts   []account `json:"accounts"`
-	Page       int       `json:"page"`
-	PageSize   int       `json:"page_size"`
-	Total      int       `json:"total"`
-	Pages      int       `json:"pages"`
-	Configured bool      `json:"bps_configured"`
-	OAuthReady bool      `json:"bps_oauth_ready"`
+	Accounts     []account `json:"accounts"`
+	Page         int       `json:"page"`
+	PageSize     int       `json:"page_size"`
+	Total        int       `json:"total"`
+	Pages        int       `json:"pages"`
+	Configured   bool      `json:"bps_configured"`
+	OAuthReady   bool      `json:"bps_oauth_ready"`
+	DeviceReady  bool      `json:"bps_device_ready"`
+	BrowserReady bool      `json:"bps_browser_ready"`
 }
 
 type pageQuery struct {
@@ -91,6 +93,7 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		page := paginate(entries, query)
 		page.Configured = cfg.configured()
 		page.OAuthReady = cfg.oauthReady()
+		page.DeviceReady, page.BrowserReady = cfg.deviceReady(), cfg.browserReady()
 		if page.OAuthReady {
 			p.clearOrphanedBindings(entries)
 			p.populateBPS(cfg, entries, &page)

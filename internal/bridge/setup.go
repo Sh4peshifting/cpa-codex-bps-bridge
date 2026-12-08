@@ -119,7 +119,8 @@ func (preset oauthPreset) matchesCodexManager(cfg settings) bool {
 func hasOAuthOverrides(fields map[string]yaml.Node) bool {
 	for _, key := range []string{"bps-device-flow", "bps-verification-mode", "bps-device-url", "bps-device-poll-url",
 		"bps-device-verification-url", "bps-oauth-redirect-url", "bps-token-url", "bps-oauth-issuer", "bps-jwks-url",
-		"bps-jwt-workspace-claim", "bps-introspection-url", "bps-client-id", "bps-audience"} {
+		"bps-jwt-workspace-claim", "bps-introspection-url", "bps-client-id", "bps-audience",
+		"bps-browser-authorize-url", "bps-browser-redirect-url"} {
 		if _, present := fields[key]; present {
 			return true
 		}
@@ -139,7 +140,8 @@ func (cfg *settings) setupValues() map[string]any {
 		"bps-oauth-redirect-url": cfg.redirectURL, "bps-token-url": cfg.tokenEndpoint, "bps-websocket-url": cfg.websocket,
 		"bps-oauth-issuer": cfg.issuer, "bps-jwks-url": cfg.jwks, "bps-introspection-url": cfg.introspect,
 		"bps-client-id": cfg.clientID, "bps-audience": cfg.audience,
-		"bps-jwt-workspace-claim": cfg.workspaceClaim,
+		"bps-jwt-workspace-claim":   cfg.workspaceClaim,
+		"bps-browser-authorize-url": cfg.browserAuthorize, "bps-browser-redirect-url": cfg.browserRedirect,
 	}
 }
 
@@ -147,22 +149,14 @@ func (cfg *settings) oauthMissing() []string {
 	missing := []string{}
 	for _, field := range []struct{ key, value string }{
 		{"bps-client-id", cfg.clientID},
-		{"bps-device-url", cfg.deviceEndpoint}, {"bps-token-url", cfg.tokenEndpoint},
+		{"bps-token-url", cfg.tokenEndpoint},
 	} {
 		if field.value == "" {
 			missing = append(missing, field.key)
 		}
 	}
-	if cfg.deviceFlow == "bps-pkce" {
-		if cfg.devicePoll == "" {
-			missing = append(missing, "bps-device-poll-url")
-		}
-		if cfg.verifyURL == "" {
-			missing = append(missing, "bps-device-verification-url")
-		}
-		if cfg.redirectURL == "" {
-			missing = append(missing, "bps-oauth-redirect-url")
-		}
+	if cfg.browserAuthorize == "" {
+		missing = append(missing, cfg.deviceMissing()...)
 	}
 	if cfg.verifyMode != codexManagerMode && cfg.audience == "" {
 		missing = append(missing, "bps-audience")
@@ -176,6 +170,25 @@ func (cfg *settings) oauthMissing() []string {
 		}
 	} else if cfg.verifyMode == "introspection" && cfg.introspect == "" {
 		missing = append(missing, "bps-introspection-url")
+	}
+	return missing
+}
+
+func (cfg *settings) deviceMissing() []string {
+	missing := []string{}
+	if cfg.deviceEndpoint == "" {
+		missing = append(missing, "bps-device-url")
+	}
+	if cfg.deviceFlow == "bps-pkce" {
+		if cfg.devicePoll == "" {
+			missing = append(missing, "bps-device-poll-url")
+		}
+		if cfg.verifyURL == "" {
+			missing = append(missing, "bps-device-verification-url")
+		}
+		if cfg.redirectURL == "" {
+			missing = append(missing, "bps-oauth-redirect-url")
+		}
 	}
 	return missing
 }

@@ -65,8 +65,8 @@ func TestTextFrameKeepsOriginalModelAndInstructions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if request.Model != "gpt-fixture" || request.Effort != "xhigh" ||
-		len(request.Input) != 3 || request.Input[0].Content[0].Text != "keep the original" ||
-		request.Input[2].Content[0].Text != "two" {
+		len(request.Input) != 3 || request.Input[0].Content[0]["text"] != "keep the original" ||
+		request.Input[2].Content[0]["text"] != "two" {
 		t.Fatalf("unexpected frame: %s", frame.payload)
 	}
 	if _, err := prepareFrame(raw, "else"); err == nil {

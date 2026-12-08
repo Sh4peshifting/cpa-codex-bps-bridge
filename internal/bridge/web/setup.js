@@ -8,6 +8,7 @@ const fieldSpecs = [
   ['bps-device-url', '设备码地址'], ['bps-device-poll-url', '设备码轮询地址'],
   ['bps-device-verification-url', '授权验证页'], ['bps-oauth-redirect-url', 'OAuth 回调地址'],
   ['bps-token-url', 'Token 交换地址'], ['bps-oauth-issuer', '预期签发方（Issuer）'],
+  ['bps-browser-authorize-url', '浏览器授权端点（可选）'], ['bps-browser-redirect-url', '浏览器授权的 CPA HTTPS 回调（可选）'],
   ['bps-jwks-url', '签名公钥地址（JWKS）'], ['bps-introspection-url', 'Introspection 地址'],
   ['bps-jwt-workspace-claim', 'JWT 工作区声明', {'': '独立工作区声明', account: '签发方以账号 ID 表示工作区'}],
   ['bps-websocket-url', 'BPS WebSocket 地址'],
@@ -94,8 +95,12 @@ export function firstSetup(onSaved, onManagementError) {
     inputs.get('bps-audience').parentElement.hidden = reference;
     inputs.get('bps-oauth-issuer').parentElement.hidden = reference;
     inputs.get('bps-device-flow').disabled = reference;
+    const browserFields = ['bps-browser-authorize-url', 'bps-browser-redirect-url'];
+    for (const id of browserFields) inputs.get(id).parentElement.hidden = reference;
     for (const name of [...baseRequired, ...pkceFields, 'bps-websocket-url']) inputs.get(name).readOnly = reference;
-    const required = [...baseRequired, ...(pkce ? pkceFields : []), ...(reference ? [] : ['bps-audience']),
+    const browser = !reference && browserFields.some((id) => inputs.get(id).value.trim());
+    const authorization = browser ? ['bps-client-id', 'bps-token-url', ...browserFields] : [...baseRequired, ...(pkce ? pkceFields : [])];
+    const required = [...authorization, ...(reference ? [] : ['bps-audience']),
       ...(jwt ? ['bps-oauth-issuer', 'bps-jwks-url'] : mode.value === 'introspection' ? ['bps-introspection-url'] : [])];
     describeMissing(required.filter((id) => !inputs.get(id).value.trim()));
   }
@@ -139,7 +144,8 @@ export function firstSetup(onSaved, onManagementError) {
   }
 
   function updateOAuthHint() {
-    feedback('oauth-hint', activeOAuth ? '选择一个 Codex 文件进行 BPS 设备码授权。' :
+    const action = activeFields['bps-browser-authorize-url'] ? '进行 BPS 授权。' : '进行 BPS 设备码授权。';
+    feedback('oauth-hint', activeOAuth ? `选择一个 Codex 文件${action}` :
       (defaultPreset ? 'OAuth 配置尚未就绪，请检查高级设置。' : '当前安装包没有经验证的默认 OAuth 预设。已有获准参数时，可在高级设置中配置。'));
   }
 
@@ -290,7 +296,8 @@ export function firstSetup(onSaved, onManagementError) {
     }
     if (draft['bps-verification-mode'] !== 'jwt') draft['bps-jwt-workspace-claim'] = '';
     if (draft['bps-verification-mode'] === 'codex-manager') {
-      for (const key of ['bps-audience', 'bps-oauth-issuer', 'bps-jwks-url', 'bps-introspection-url']) draft[key] = '';
+      for (const key of ['bps-audience', 'bps-oauth-issuer', 'bps-jwks-url', 'bps-introspection-url',
+        'bps-browser-authorize-url', 'bps-browser-redirect-url']) draft[key] = '';
     }
     void saveConfig(draft, 'setup-result');
   });

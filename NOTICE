@@ -243,3 +243,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
+=============================================
+Licensed under the Apache License, Version 2.0.
+See docs/licenses/Apache-2.0.txt for the full license.
+
+golang.org/x/time v0.14.0 and golang.org/x/text v0.43.0
+=====================================================
+Copyright 2009 The Go Authors.
+The BSD 3-Clause license and the Go Authors' patent grant for these modules
+are reproduced above under "Go standard library".

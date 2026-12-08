@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import hashlib
+import html
 import http.server
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ import struct
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 IDENTITY = {"account_id": "account-fixture", "workspace_id": "workspace-fixture",
             "user_id": "user-fixture"}
@@ -76,6 +77,8 @@ def mock_bps(directory, *, signed=False, reference=False):
     approved = threading.Event()
     rate_limited = threading.Event()
     exchange_limited = threading.Event()
+    handshakes = 0
+    browser_grants = {}
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     grant = secrets.token_urlsafe(24)
@@ -158,6 +161,13 @@ def mock_bps(directory, *, signed=False, reference=False):
                 identity = {**IDENTITY, "workspace_id": "other"} if mismatch.is_set() else IDENTITY
                 obj = {"active": True, "client_id": CLIENT_ID, "aud": [AUDIENCE],
                        "sub": "issuer-fixture", "exp": int(time.time()) + 60, **identity}
+            elif self.path == "/browser-token":
+                assert set(form) == {"grant_type", "client_id", "redirect_uri", "code", "code_verifier"}
+                assert form["grant_type"] == ["authorization_code"]
+                redirect, expected = browser_grants.pop(form["code"][0])
+                assert form["redirect_uri"] == [redirect]
+                assert base64url(hashlib.sha256(form["code_verifier"][0].encode()).digest()) == expected
+                obj = {"access_token": token, "token_type": "Bearer", "expires_in": 60}
             else:
                 self.send_error(404)
                 return
@@ -177,6 +187,29 @@ def mock_bps(directory, *, signed=False, reference=False):
             self.wfile.write(data)
 
         def do_GET(self):
+            nonlocal handshakes
+            if urlsplit(self.path).path == "/authorize":
+                query = parse_qs(urlsplit(self.path).query)
+                if query.get("confirm") == ["yes"]:
+                    query.pop("confirm")
+                    redirect = query["redirect_uri"][0]
+                    grant = secrets.token_urlsafe(24)
+                    browser_grants[grant] = (redirect, query["code_challenge"][0])
+                    self.send_response(302)
+                    self.send_header("Location", redirect + "?" + urlencode({"state": query["state"][0], "code": grant}))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                assert set(query) == {"client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge",
+                                      "code_challenge_method"}
+                assert query["client_id"] == [CLIENT_ID] and query["response_type"] == ["code"]
+                assert query["code_challenge_method"] == ["S256"] and len(query["code_challenge"][0]) == 43
+                callback = urlsplit(query["redirect_uri"][0])
+                assert callback.scheme == "https" and callback.hostname == "127.0.0.1"
+                assert callback.path == "/v0/resource/plugins/cpa-codex-bps-bridge/oauth-callback.html"
+                approval = html.escape("/authorize?" + urlencode({**query, "confirm": ["yes"]}, doseq=True))
+                self.send_html(f'<a href="{approval}">Confirm browser authorization</a>')
+                return
             if browser_oauth and self.path == "/verify":
                 self.send_html('<form method="post"><label>Device code <input name="code"></label>'
                                '<button>Authorize test account</button></form>')
@@ -193,6 +226,10 @@ def mock_bps(directory, *, signed=False, reference=False):
             assert self.headers["Chatgpt-Account-Id"] == IDENTITY["account_id"]
             assert self.headers["Sec-WebSocket-Protocol"] == "responses"
             assert not self.headers.get("Cookie") and not self.headers.get("Origin")
+            handshakes += 1
+            if not browser_oauth and handshakes == 1:
+                self.send_payload(b"", "text/plain", 503)
+                return
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
             accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
             self.send_response(101)
@@ -204,7 +241,7 @@ def mock_bps(directory, *, signed=False, reference=False):
             frame = read_frame(self.rfile)
             assert frame["model"] == "fixture" and frame["type"] == "response.create"
             requests.append(frame)
-            prompt = next(item["content"][0]["text"] for item in frame["input"] if item.get("role") == "user")
+            prompt = [item["content"][0]["text"] for item in frame["input"] if item.get("role") == "user"][-1]
             if prompt == "cancellation fixture":
                 send_frame(self.wfile, {"type": "response.output_text.delta", "delta": "cancel-ready"})
                 self.connection.settimeout(10)
@@ -216,9 +253,18 @@ def mock_bps(directory, *, signed=False, reference=False):
                     canceled.set()
                 self.close_connection = True
                 return
-            response = {"id": "resp_bps_fixture", "object": "response", "model": "fixture",
-                        "status": "completed", "output": [{"type": "message", "role": "assistant",
-                        "content": [{"type": "output_text", "text": "bps-stream-fixture"}]}]}
+            response = {"id": "resp_bps_fixture", "object": "response", "model": "fixture", "created_at": 1770000000,
+                        "status": "completed", "output": [{"type": "message", "role": "assistant", "status": "completed",
+                        "id": "msg_fixture", "content": [{"type": "output_text", "text": "bps-stream-fixture",
+                                                         "annotations": []}]}]}
+            if prompt == "websocket continuation":
+                assert [item["role"] for item in frame["input"]] == ["user", "assistant", "user"], frame
+                assert frame["input"][1]["content"][0]["text"] == "bps-stream-fixture"
+            if prompt == "image fixture":
+                assert frame["input"][-1]["content"][1] == {
+                    "type": "input_image", "image_url": "https://images.example/fixture.png", "detail": "high"}
+            if prompt == "encrypted history fixture":
+                assert frame["input"][0] == {"type": "reasoning", "summary": [], "encrypted_content": "opaque-fixture"}
             if prompt == "reasoning fixture":
                 assert "include" not in frame
                 reasoning = {"type": "reasoning", "id": "rs_fixture", "summary": [], "encrypted_content": "opaque-fixture"}
@@ -232,6 +278,28 @@ def mock_bps(directory, *, signed=False, reference=False):
                 send_frame(self.wfile, {"type": "response.completed", "response": {**response, "output": []}})
                 self.close_connection = True
                 return
+            if prompt in ("custom tool fixture", "namespace fixture"):
+                catalog = frame["input"][0]["content"][0]["text"]
+                assert '"name":"demo"' in catalog and '"name":"lookup"' in catalog and "tools" not in frame
+                raw = "line one\nline two"
+                outer = {"summary": "codex2api.custom/demo.lookup", "code": raw} if prompt == "custom tool fixture" else {
+                    "code": json.dumps({"name": "demo.lookup", "arguments": {"key": "example"}})}
+                prior = [item for item in frame["input"] if item["type"] == "function_call"]
+                if prior:
+                    assert len(prior) == 1 and frame["input"][-1]["output"] == "tool result"
+                    assert frame["input"][-1]["type"] == "function_call_output"
+                    assert frame["input"][-1]["call_id"] == prior[0]["call_id"] == "call_fixture"
+                    encoded = json.loads(prior[0]["arguments"])
+                    if prompt == "custom tool fixture":
+                        assert encoded["code"] == raw and encoded["summary"] == outer["summary"]
+                    else:
+                        assert json.loads(encoded["code"]) == json.loads(outer["code"])
+                else:
+                    response["output"] = [{"type": "function_call", "id": "fc_fixture", "call_id": "call_fixture",
+                                           "status": "completed", "name": "run_officejs", "arguments": json.dumps(outer)}]
+                    send_frame(self.wfile, {"type": "response.completed", "response": response})
+                    self.close_connection = True
+                    return
             if prompt in ("function fixture", "invalid function fixture"):
                 catalog = frame["input"][0]["content"][0]["text"]
                 assert '"name":"lookup"' in catalog and "tools" not in frame
@@ -259,8 +327,16 @@ def mock_bps(directory, *, signed=False, reference=False):
                 send_frame(self.wfile, {"type": "response.completed", "response": response})
                 self.close_connection = True
                 return
+            if prompt in ("valid json fixture", "invalid json fixture", "different json fixture"):
+                assert "Return exactly one JSON object" in frame["input"][0]["content"][0]["text"]
+                response["output"][0]["content"][0]["text"] = ('{"ok":true}' if prompt != "invalid json fixture" else '{"ok":7}')
             send_frame(self.wfile, {"type": "basispoints.response.heartbeat"})
-            send_frame(self.wfile, {"type": "response.output_text.delta", "delta": "bps-stream-fixture"})
+            send_frame(self.wfile, {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}})
+            delta = response["output"][-1]["content"][0]["text"]
+            if prompt == "different json fixture":
+                delta = '{"ok":false}'
+            send_frame(self.wfile, {"type": "response.output_text.delta", "delta": delta, "item_id": "msg_fixture",
+                                    "output_index": len(response["output"]) - 1, "content_index": 0})
             send_frame(self.wfile, {"type": "response.completed", "response": response})
             self.close_connection = True
 

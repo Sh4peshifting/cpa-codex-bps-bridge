@@ -35,6 +35,15 @@ curl --no-buffer "$CPA_BASE/v1/responses" \
 - 本插件通过 CPA 的 `host.auth.save` 保存独立 BPS 记录。CPA 以 `0600` 请求创建新文件。v8.1.15 的回调采用直接文件写入，部署应备份并保持宿主目录访问受限。浏览器 API 返回账号状态、到期时间和一次性授权提示。BPS 没有开启自动刷新，到期后重新授权。
 - 删除原文件后，执行器立即拒绝已有绑定。下一次管理列表读取会尝试把孤立 BPS 记录替换为停用的空凭据，保留宿主可识别的停用记录。管理接口也可以主动解绑。
 
+## 浏览器授权
+
+服务方需允许自定义公开客户端使用 Authorization Code + S256 PKCE 和 `openid email profile organization.read` 范围。回调注册为 `https://<CPA 管理面板域名>/v0/resource/plugins/cpa-codex-bps-bridge/oauth-callback.html`，与插件页使用相同的协议、主机名和端口。
+
+在「高级设置 / 自定义 OAuth」使用自定义客户端，填写授权端点和已注册的 CPA 回调，并配置 Token 交换和 JWT 或 Introspection。保存后，对选中的 Codex 账号点「浏览器授权」，在服务方页面确认后回到 CPA 查看绑定。浏览器模式可独立于设备码使用。授权会话最多保留 15 分钟，授权码只交换一次。反向代理应避免把回调地址的查询参数写入日志。
+
+内置设备码客户端使用参考项目的设备码回调。bps-local-public 的普通浏览器回调注册在服务方扩展上，CPA 的 HTTPS 地址需要单独注册。默认预设继续使用设备码。 [协议来源](upstream.md)
+
+
 ## 管理面板和诊断
 
 插件只接受 CPA 宿主鉴权后的管理请求。面板 v1.29.5 已记住的登录状态可以在同源复用，手动密钥只留在页面内存。代理应保留 `X-CPA-VERSION` 响应头，同源保护管理页、`/v0/resource/plugins/` 和 `/v0/management/`。Access 跳转由顶层页面重新完成，Fetch 不跟随已携带管理密钥的请求重定向。
