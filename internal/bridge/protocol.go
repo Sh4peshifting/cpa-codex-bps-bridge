@@ -3,11 +3,14 @@ package bridge
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -23,21 +26,34 @@ func textMessage(role, text string) message {
 
 type preparedFrame struct {
 	payload    []byte
-	functions  map[string]string
+	tools      toolPlan
 	structured *structuredOutput
+	opaque     [][sha256.Size]byte
 }
 
 func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
+	return prepareMappedFrame(raw, model, &settings{}, "")
+}
+
+func prepareMappedFrame(raw []byte, model string, cfg *settings, scope string) (*preparedFrame, error) {
 	var fields map[string]json.RawMessage
 	if len(raw) > 2<<20 || json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return nil, errors.New("invalid Responses request")
 	}
 	for key, value := range fields {
 		switch key {
-		case "model", "input", "instructions", "stream", "reasoning", "reasoning_effort", "tools", "tool_choice", "text":
-		case "store", "background", "parallel_tool_calls":
+		case "model", "input", "instructions", "stream", "reasoning", "reasoning_effort", "tools", "tool_choice", "text", "context_management", "prompt_cache_key":
+		case "store", "background":
 			if !bytes.Equal(value, []byte("false")) && !bytes.Equal(value, []byte("null")) {
 				return nil, errors.New("BPS cannot preserve the requested Responses options")
+			}
+		case "parallel_tool_calls":
+			if string(value) != "true" && string(value) != "false" && string(value) != "null" {
+				return nil, errors.New("parallel_tool_calls must be a boolean")
+			}
+		case "service_tier":
+			if string(value) != `"auto"` && string(value) != `"default"` && string(value) != "null" {
+				return nil, errors.New("BPS supports the default service tier")
 			}
 		case "include":
 			var includes []string
@@ -50,11 +66,11 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 		}
 	}
 	var requested string
-	if json.Unmarshal(fields["model"], &requested) != nil || requested != model {
-		return nil, errors.New("BPS upstream model must match the requested model")
+	if json.Unmarshal(fields["model"], &requested) != nil || cfg.upstreamModel(requested) != model {
+		return nil, errors.New("BPS upstream model does not match the requested model mapping")
 	}
 
-	functions, toolInstructions, err := prepareFunctions(fields["tools"], fields["tool_choice"])
+	tools, err := prepareFunctions(fields["tools"], fields["tool_choice"])
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +78,7 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 	if err != nil {
 		return nil, err
 	}
-	if structured != nil && len(functions) > 0 {
+	if structured != nil && len(tools.allowed) > 0 {
 		return nil, errors.New("BPS structured output cannot be combined with active tools")
 	}
 	var input []any
@@ -75,24 +91,25 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 			input = append(input, textMessage("developer", instructions))
 		}
 	}
-	if toolInstructions != "" {
-		input = append(input, textMessage("developer", toolInstructions))
+	if tools.instructions != "" {
+		input = append(input, textMessage("developer", tools.instructions))
 	}
 	if outputInstructions != "" {
 		input = append(input, textMessage("developer", outputInstructions))
 	}
 	var text string
+	var opaque [][sha256.Size]byte
+	var history []map[string]json.RawMessage
 	rawInput := bytes.TrimSpace(fields["input"])
 	if len(rawInput) > 0 && rawInput[0] == '"' && json.Unmarshal(rawInput, &text) == nil {
 		input = append(input, textMessage("user", text))
 	} else {
-		var items []map[string]json.RawMessage
-		if json.Unmarshal(rawInput, &items) != nil || len(items) == 0 {
+		if json.Unmarshal(rawInput, &history) != nil || len(history) == 0 {
 			return nil, errors.New("BPS requires text input or a full conversation history")
 		}
 		calls := make(map[string]string)
 		var pending string
-		for _, item := range items {
+		for _, item := range history {
 			var kind string
 			_ = json.Unmarshal(item["type"], &kind)
 			if kind == "function_call" || kind == "function_call_output" || kind == "custom_tool_call" || kind == "custom_tool_call_output" {
@@ -103,12 +120,17 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 				input = append(input, converted)
 				continue
 			}
-			if kind == "reasoning" {
+			if kind == "reasoning" || kind == "compaction" {
 				converted, err := historyReasoning(item)
 				if err != nil {
 					return nil, err
 				}
+				opaque = append(opaque, sha256.Sum256([]byte(converted["encrypted_content"].(string))))
 				input = append(input, converted)
+				continue
+			}
+			if kind == "compaction_trigger" && len(item) == 1 {
+				input = append(input, item)
 				continue
 			}
 			converted, err := historyMessage(item)
@@ -121,31 +143,117 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 			return nil, errors.New("BPS tool history must include the result of each call")
 		}
 	}
-	effort := "medium"
-	if data := fields["reasoning"]; len(data) > 0 && !bytes.Equal(data, []byte("null")) {
-		var reasoning map[string]json.RawMessage
-		if json.Unmarshal(data, &reasoning) != nil || len(reasoning) != 1 ||
-			json.Unmarshal(reasoning["effort"], &effort) != nil || len(fields["reasoning_effort"]) != 0 {
-			return nil, errors.New("BPS only supports reasoning.effort")
-		}
-	} else if data := fields["reasoning_effort"]; len(data) > 0 && json.Unmarshal(data, &effort) != nil {
-		return nil, errors.New("BPS reasoning effort must be text")
+	effort, err := requestEffort(fields, cfg)
+	if err != nil {
+		return nil, err
 	}
-	switch effort {
-	case "low", "medium", "high", "xhigh", "max":
-	default:
-		return nil, errors.New("requested BPS reasoning effort is unsupported")
+	metadata, err := conversationMetadata(scope, fields["prompt_cache_key"], rawInput, history)
+	if err != nil {
+		return nil, err
 	}
-	payload, err := json.Marshal(map[string]any{
+	frame := map[string]any{
 		"type": "response.create", "basispoints_request_id": nonce(),
 		"model": model, "model_selection": "explicit", "reasoning_effort": effort,
 		"input": input, "stream": true, "store": false,
-		"metadata": map[string]string{"task_id": nonce(), "turn_id": nonce(), "agent_iteration": "1"},
-	})
+		"metadata": metadata,
+	}
+	if raw := fields["context_management"]; len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
+		var options []struct {
+			Type      string `json:"type"`
+			Threshold int    `json:"compact_threshold"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&options) != nil || len(options) != 1 || options[0].Type != "compaction" || options[0].Threshold <= 0 {
+			return nil, errors.New("BPS context_management requires one compaction with a positive compact_threshold")
+		}
+		frame["context_management"] = options
+	}
+	payload, err := json.Marshal(frame)
 	if len(payload) > 2<<20 {
 		return nil, errors.New("converted BPS request exceeds the size limit")
 	}
-	return &preparedFrame{payload: payload, functions: functions, structured: structured}, err
+	return &preparedFrame{payload: payload, tools: tools, structured: structured, opaque: opaque}, err
+}
+
+func conversationMetadata(scope string, rawKey, rawInput json.RawMessage, history []map[string]json.RawMessage) (map[string]string, error) {
+	var cacheKey string
+	if len(rawKey) > 0 && (json.Unmarshal(rawKey, &cacheKey) != nil || len(cacheKey) > 1024) {
+		return nil, errors.New("invalid Responses prompt_cache_key")
+	}
+	turnEnd := 0
+	for i, item := range history {
+		if string(item["role"]) == `"user"` {
+			turnEnd = i + 1
+		}
+	}
+	iteration := 1
+	for _, item := range history[turnEnd:] {
+		if kind := string(item["type"]); kind == `"function_call_output"` || kind == `"custom_tool_call_output"` {
+			iteration++
+		}
+	}
+	first, turn := rawInput, rawInput
+	if len(history) > 0 {
+		first, _ = json.Marshal(history[0])
+		turn, _ = json.Marshal(history[:turnEnd])
+	}
+	if cacheKey == "" {
+		cacheKey = scopedFingerprint(scope, "history", first)
+	}
+	taskID := scopedFingerprint(scope, "task", []byte(cacheKey))
+	return map[string]string{
+		"task_id": taskID, "turn_id": scopedFingerprint(taskID, "turn", turn),
+		"agent_iteration": strconv.Itoa(iteration),
+	}, nil
+}
+
+// The upstream sees a stable identifier scoped to the caller and bound account.
+func scopedFingerprint(scope, purpose string, raw []byte) string {
+	sum := sha256.Sum256(append([]byte(scope+"\x00"+purpose+"\x00"), raw...))
+	return hex.EncodeToString(sum[:16])
+}
+
+func requestEffort(fields map[string]json.RawMessage, cfg *settings) (string, error) {
+	effort := "medium"
+	if data := fields["reasoning"]; len(data) > 0 && !bytes.Equal(data, []byte("null")) {
+		var reasoning struct {
+			Effort  string `json:"effort"`
+			Summary string `json:"summary"`
+			Mode    string `json:"mode"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&reasoning) != nil || len(fields["reasoning_effort"]) != 0 {
+			return "", errors.New("BPS reasoning request is invalid")
+		}
+		if reasoning.Mode != "" && reasoning.Mode != "standard" {
+			return "", errors.New("BPS only supports standard reasoning mode")
+		}
+		switch reasoning.Summary {
+		case "", "auto", "concise", "detailed":
+		default:
+			return "", errors.New("BPS reasoning summary is invalid")
+		}
+		if reasoning.Effort != "" {
+			effort = reasoning.Effort
+		}
+	} else if data := fields["reasoning_effort"]; len(data) > 0 && json.Unmarshal(data, &effort) != nil {
+		return "", errors.New("BPS reasoning effort must be text")
+	}
+	if mapped, ok := cfg.effortAliases[effort]; ok {
+		effort = mapped
+	}
+	switch effort {
+	case "low", "medium", "high", "xhigh", "max":
+		return effort, nil
+	case "none", "minimal":
+		return "low", nil
+	case "ultra":
+		return "max", nil
+	default:
+		return "", errors.New("requested BPS reasoning effort is unsupported")
+	}
 }
 
 func nonce() string {
@@ -257,6 +365,9 @@ func historyReasoning(item map[string]json.RawMessage) (map[string]any, error) {
 	var opaque string
 	if json.Unmarshal(item["encrypted_content"], &opaque) != nil || opaque == "" {
 		return nil, invalid
+	}
+	if bytes.Equal(item["type"], []byte(`"compaction"`)) {
+		return map[string]any{"type": "compaction", "encrypted_content": opaque}, nil
 	}
 	return map[string]any{"type": "reasoning", "summary": []any{}, "encrypted_content": opaque}, nil
 }

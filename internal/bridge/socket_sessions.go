@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"net/http"
 	"strings"
@@ -16,11 +17,15 @@ type socketSessions struct {
 }
 
 type socketSession struct {
-	caller   string
-	hostID   string
+	caller  string
+	hostID  string
+	expires time.Time
+	opaque  map[[sha256.Size]byte]socketOwner
+}
+
+type socketOwner struct {
 	bound    string
 	identity accountIdentity
-	expires  time.Time
 }
 
 func websocketUpgrade(headers http.Header) bool {
@@ -54,20 +59,53 @@ func (s *socketSessions) open(challenge, caller string, now time.Time) int {
 	return 0
 }
 
-func (s *socketSessions) bind(challenge, caller, hostID string, cred credential, now time.Time) bool {
+type socketTurn int
+
+const (
+	socketInvalid socketTurn = iota
+	socketAccepted
+	socketOpaqueHistory
+)
+
+func (s *socketSessions) bind(challenge, caller, hostID string, cred credential, opaque [][sha256.Size]byte, now time.Time) socketTurn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session, ok := s.entries[challenge]
-	if !ok || hostID == "" || session.caller != caller || !session.expires.After(now) {
-		return false
+	if !ok || hostID == "" || session.caller != caller || !session.expires.After(now) ||
+		(session.hostID != "" && session.hostID != hostID) {
+		return socketInvalid
 	}
-	if session.hostID != "" && (session.hostID != hostID || session.bound != cred.BoundIndex || session.identity != cred.Identity) {
-		return false
+	owner := socketOwner{cred.BoundIndex, cred.Identity}
+	for _, digest := range opaque {
+		if session.opaque[digest] != owner {
+			return socketOpaqueHistory
+		}
 	}
-	session.hostID, session.bound, session.identity = hostID, cred.BoundIndex, cred.Identity
+	session.hostID = hostID
 	session.expires = now.Add(socketIdleTimeout)
 	s.entries[challenge] = session
-	return true
+	return socketAccepted
+}
+
+func (s *socketSessions) remember(challenge, hostID string, owner socketOwner, digest [sha256.Size]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.entries[challenge]
+	if !ok || session.hostID != hostID {
+		return
+	}
+	if session.opaque == nil {
+		session.opaque = make(map[[sha256.Size]byte]socketOwner)
+	}
+	if len(session.opaque) < 256 {
+		if previous, exists := session.opaque[digest]; !exists || previous == owner {
+			session.opaque[digest] = owner
+		} else {
+			// A repeated opaque payload shared across identities has ambiguous provenance.
+			session.opaque[digest] = socketOwner{}
+		}
+	}
+	s.entries[challenge] = session
 }
 
 func (s *socketSessions) known(challenge string) bool {

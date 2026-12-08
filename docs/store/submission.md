@@ -9,7 +9,7 @@ Add CPA Codex BPS Bridge to the plugin registry
 ## PR 正文
 
 CPA Codex BPS Bridge provides an independent native BPS Provider for CPA
-v8.1.15. A dedicated caller key selects BPS for supported Codex model names.
+v8.1.18. A dedicated caller key selects BPS for supported Codex model names.
 It also includes management diagnostics, separate device OAuth binding and
 text Responses and client function conversion. The upstream interface requires an approved
 OAuth client, endpoint and account permission.

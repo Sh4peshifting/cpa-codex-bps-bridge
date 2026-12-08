@@ -20,60 +20,36 @@ type accountIdentity struct {
 	Workspace string `json:"workspace_id"`
 }
 
-func (id accountIdentity) complete() bool {
-	return id.Account != "" && id.User != "" && id.Workspace != ""
-}
-
 type credential struct {
-	Type           string          `json:"type"`
-	BoundIndex     string          `json:"codex_auth_index"`
-	Identity       accountIdentity `json:"identity"`
-	Token          string          `json:"access_token"`
-	ClientID       string          `json:"client_id"`
-	Audience       string          `json:"audience"`
-	Introspection  string          `json:"introspection_endpoint"`
-	Issuer         string          `json:"issuer,omitempty"`
-	JWKS           string          `json:"jwks_url,omitempty"`
-	VerifyMode     string          `json:"verification_mode,omitempty"`
-	WorkspaceClaim string          `json:"workspace_claim,omitempty"`
-	TokenEndpoint  string          `json:"token_endpoint,omitempty"`
-	Endpoint       string          `json:"websocket_endpoint"`
-	Expires        time.Time       `json:"expires_at"`
-	ProxyURL       string          `json:"proxy_url,omitempty"`
-	Disabled       bool            `json:"disabled"`
+	Catalog       *modelSnapshot  `json:"model_catalog,omitempty"`
+	Type          string          `json:"type"`
+	BoundIndex    string          `json:"codex_auth_index"`
+	Identity      accountIdentity `json:"identity"`
+	Token         string          `json:"access_token"`
+	ClientID      string          `json:"client_id"`
+	VerifyMode    string          `json:"verification_mode,omitempty"`
+	TokenEndpoint string          `json:"token_endpoint,omitempty"`
+	Endpoint      string          `json:"websocket_endpoint"`
+	Expires       time.Time       `json:"expires_at"`
+	ProxyURL      string          `json:"proxy_url,omitempty"`
+	Disabled      bool            `json:"disabled"`
 }
 
 func parseCredential(raw []byte) (credential, bool) {
 	var cred credential
 	err := json.Unmarshal(raw, &cred)
 	return cred, err == nil && cred.Type == provider && cred.BoundIndex != "" &&
-		cred.Identity.usableFor(cred.VerifyMode) && cred.Token != "" && !cred.Expires.IsZero()
+		cred.Identity.usable() && cred.Token != "" && !cred.Expires.IsZero()
 }
 
-func (id accountIdentity) usableFor(mode string) bool {
-	return id.complete() || mode == codexManagerMode && id.Account != "" && id.Workspace != ""
-}
+func (id accountIdentity) usable() bool { return id.Account != "" && id.Workspace != "" }
 
 func (cred credential) matchesOAuth(cfg *settings) bool {
-	if cred.VerifyMode == "" {
-		cred.VerifyMode = "introspection"
-	}
-	if !cfg.oauthReady() || cred.ClientID != cfg.clientID || cred.VerifyMode != cfg.verifyMode {
-		return false
-	}
-	if cred.VerifyMode == codexManagerMode {
-		return cred.TokenEndpoint == cfg.tokenEndpoint
-	}
-	if cred.TokenEndpoint != "" && cred.TokenEndpoint != cfg.tokenEndpoint {
-		return false
-	}
-	return cred.Audience == cfg.audience && cred.Issuer == cfg.issuer &&
-		(cred.VerifyMode == "jwt" && cred.JWKS == cfg.jwks && cred.WorkspaceClaim == cfg.workspaceClaim ||
-			cred.VerifyMode == "introspection" && cred.Introspection == cfg.introspect)
+	return cred.VerifyMode == codexManagerMode && cred.ClientID == cfg.clientID && cred.TokenEndpoint == cfg.tokenEndpoint
 }
 
 func (cred credential) matchesSettings(cfg *settings) bool {
-	return cfg.configured() && cred.matchesOAuth(cfg) && cred.Endpoint == cfg.websocket
+	return cred.matchesOAuth(cfg) && cred.Endpoint == cfg.websocket
 }
 
 func credentialFilename(authIndex string) string {
@@ -105,7 +81,7 @@ func hostResult[T any](p *Plugin, method string, request any) (T, error) {
 	return result, nil
 }
 
-func (p *Plugin) codexIdentity(index, verifyMode string) (accountIdentity, string, error) {
+func (p *Plugin) codexIdentity(index string) (accountIdentity, string, error) {
 	req := pluginapi.HostAuthGetRequest{AuthIndex: index}
 	runtime, err := hostResult[pluginapi.HostAuthGetRuntimeResponse](p, pluginabi.MethodHostAuthGetRuntime, req)
 	if err != nil || runtime.Auth.Provider != "codex" || runtime.Auth.RuntimeOnly ||
@@ -117,27 +93,36 @@ func (p *Plugin) codexIdentity(index, verifyMode string) (accountIdentity, strin
 		return accountIdentity{}, "", errors.New("bound Codex identity is unavailable")
 	}
 
-	// The host's own credential file is the enrolled account reference. Decode
-	// identity fields only, without ever using its bearer token for BPS.
-	var file struct {
-		Type        string `json:"type"`
-		IDToken     string `json:"id_token"`
-		AccessToken string `json:"access_token"`
-		AccountID   string `json:"account_id"`
-		WorkspaceID string `json:"workspace_id"`
-		ProxyURL    string `json:"proxy_url"`
+	file, err := parseCodexFile(physical.JSON)
+	if err != nil {
+		return accountIdentity{}, "", err
 	}
-	if json.Unmarshal(physical.JSON, &file) != nil || file.Type != "codex" {
-		return accountIdentity{}, "", errors.New("invalid Codex file reference")
-	}
-	id := identityFromCodexFile(file.IDToken, file.AccountID)
-	if verifyMode == codexManagerMode {
-		id = codexManagerFileIdentity(file.AccountID, file.WorkspaceID, file.AccessToken, file.IDToken)
-	}
-	if !id.usableFor(verifyMode) || !validProxy(file.ProxyURL) {
+	id := file.identity()
+	if !id.usable() || !validProxy(file.ProxyURL) {
 		return accountIdentity{}, "", errors.New("Codex account, user, workspace or proxy could not be verified")
 	}
 	return id, file.ProxyURL, nil
+}
+
+type codexFile struct {
+	Type        string `json:"type"`
+	IDToken     string `json:"id_token"`
+	AccessToken string `json:"access_token"`
+	AccountID   string `json:"account_id"`
+	WorkspaceID string `json:"workspace_id"`
+	ProxyURL    string `json:"proxy_url"`
+}
+
+func parseCodexFile(raw []byte) (codexFile, error) {
+	var file codexFile
+	if json.Unmarshal(raw, &file) != nil || file.Type != "codex" {
+		return codexFile{}, errors.New("invalid Codex file reference")
+	}
+	return file, nil
+}
+
+func (file codexFile) identity() accountIdentity {
+	return codexManagerFileIdentity(file.AccountID, file.WorkspaceID, file.AccessToken, file.IDToken)
 }
 
 func validProxy(raw string) bool {

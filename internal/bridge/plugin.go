@@ -17,7 +17,7 @@ const (
 	Repository     = "https://github.com/Sh4peshifting/cpa-codex-bps-bridge"
 	management     = "/v0/management/plugins/" + ID
 	resource       = "/v0/resource/plugins/" + ID
-	testedHost     = "v8.1.15"
+	testedHost     = "v8.1.18"
 	defaultPerPage = 20
 	maxPerPage     = 100
 )
@@ -61,7 +61,8 @@ func New(version string, callHost func(string, []byte) ([]byte, error)) *Plugin 
 		version: version, callHost: callHost, logins: make(map[string]*loginState),
 		active: make(chan struct{}, 64), starts: rate.NewLimiter(8, 2),
 	}
-	p.settings.Store(&settings{pageSize: defaultPerPage, timeoutSeconds: 120})
+	cfg := bundledSettings()
+	p.settings.Store(&cfg)
 	return p
 }
 
@@ -117,7 +118,7 @@ func (p *Plugin) configure(body []byte) []byte {
 				Description: "Codex 诊断列表的默认每页数量，1 至 100。保存后对下一次列表请求生效。",
 			}, {
 				Name: "bps-enabled", Type: pluginapi.ConfigFieldTypeBoolean, Default: false,
-				Description: "开放使用专用 CPA Key 的 BPS 请求。启用前需要配置服务方授权的端点、客户端和模型。",
+				Description: "开放 BPS 请求。请在插件设置中管理 API 密钥，并为授权账号同步模型。",
 			}, {
 				Name: "bps-timeout-seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: 120,
 				Description: "单次 BPS 请求的总超时，5 至 600 秒。",
@@ -154,7 +155,8 @@ func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 			{Method: http.MethodGet, Path: management + "/status"},
 			{Method: http.MethodGet, Path: management + "/setup"},
 			{Method: http.MethodPost, Path: management + "/setup/key"},
-			{Method: http.MethodPost, Path: management + "/setup/validate"},
+			{Method: http.MethodGet, Path: management + "/models"},
+			{Method: http.MethodPost, Path: management + "/models"},
 			{Method: http.MethodGet, Path: management + "/accounts"},
 			{Method: http.MethodPost, Path: management + "/bps/start"},
 			{Method: http.MethodPost, Path: management + "/bps/poll"},
@@ -162,6 +164,7 @@ func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 			{Method: http.MethodPost, Path: management + "/bps/browser/finish"},
 			{Method: http.MethodPost, Path: management + "/bps/toggle"},
 			{Method: http.MethodPost, Path: management + "/bps/unbind"},
+			{Method: http.MethodPost, Path: management + "/bps/cancel"},
 		},
 	}
 }

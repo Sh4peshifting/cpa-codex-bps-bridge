@@ -3,8 +3,15 @@ package bridge
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
+)
+
+var (
+	errTokenProof    = errors.New("bps_credential_verification_failed")
+	errTokenExpired  = errors.New("bps_credential_expired")
+	errTokenMismatch = errors.New("bps_credential_identity_mismatch")
 )
 
 type codexManagerIdentity struct {
@@ -76,14 +83,15 @@ func codexManagerFileIdentity(fileAccount, fileWorkspace, accessToken, idToken s
 }
 
 // The default profile only calls this for a token just returned by its
-// bundled HTTPS token endpoint, after the device grant and PKCE exchange.
+// bundled HTTPS token endpoint after the PKCE exchange.
 func verifyCodexManagerToken(token tokenReply, clientID string, expected accountIdentity, now time.Time) (time.Time, error) {
 	claims := codexManagerTokenClaims(token.Token)
 	if claims.ClientID == "" || claims.ClientID != clientID || claims.Expires == 0 {
 		return time.Time{}, errTokenProof
 	}
 	if account := claims.accountID(); account == "" || account != expected.Account ||
-		(expected.User != "" && claims.userID() != expected.User) {
+		(expected.User != "" && claims.userID() != expected.User) ||
+		firstIdentity(scopedIdentity(claims.Workspace, "ws="), scopedIdentity(claims.Auth.Workspace, "ws="), claims.accountID()) != expected.Workspace {
 		return time.Time{}, errTokenMismatch
 	}
 	if claims.Expires <= now.Unix() {

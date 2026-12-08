@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"net/http"
 	"net/url"
@@ -23,7 +24,7 @@ func (p *Plugin) startBrowserLogin(cfg *settings, index string) pluginapi.Manage
 	if !cfg.browserReady() {
 		return managementError(409, "bps_browser_oauth_not_configured")
 	}
-	identity, _, err := p.codexIdentity(index, cfg.verifyMode)
+	identity, _, err := p.codexIdentity(index)
 	if err != nil {
 		return managementError(409, "codex_identity_unavailable")
 	}
@@ -38,7 +39,7 @@ func (p *Plugin) startBrowserLogin(cfg *settings, index string) pluginapi.Manage
 	endpoint, _ := url.Parse(cfg.browserAuthorize)
 	endpoint.RawQuery = url.Values{
 		"client_id": {cfg.clientID}, "redirect_uri": {cfg.browserRedirect},
-		"response_type": {"code"}, "scope": {"openid email profile organization.read"},
+		"response_type": {"code"}, "scope": {"openid offline_access email profile organization.read"},
 		"state": {state}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])},
 		"code_challenge_method": {"S256"},
 	}.Encode()
@@ -52,12 +53,13 @@ func (p *Plugin) finishBrowserLogin(cfg *settings, input bindingRequest) plugina
 		!state.expires.After(time.Now()) || !state.cfg.sameOAuth(cfg) || !state.cfg.sameBrowser(cfg) {
 		return managementError(404, "bps_browser_session_expired")
 	}
-	if len(input.Code) < 1 || len(input.Code) > 4096 || strings.ContainsAny(input.Code, " \t\r\n") {
-		return managementError(400, "bps_browser_code_invalid")
+	code := browserCallbackCode(input.CallbackURL, cfg.browserRedirect, input.Login)
+	if code == "" {
+		return managementError(400, "bps_browser_callback_invalid")
 	}
 	// An exchange may consume the code even if its response is lost.
 	delete(p.logins, input.Login)
-	expected, proxy, err := p.codexIdentity(state.index, cfg.verifyMode)
+	expected, proxy, err := p.codexIdentity(state.index)
 	if err != nil || expected != state.identity {
 		return managementError(409, "codex_identity_changed")
 	}
@@ -70,7 +72,7 @@ func (p *Plugin) finishBrowserLogin(cfg *settings, input bindingRequest) plugina
 	defer client.CloseIdleConnections()
 	token, status, err := formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
 		"grant_type": {"authorization_code"}, "client_id": {cfg.clientID}, "redirect_uri": {cfg.browserRedirect},
-		"code": {input.Code}, "code_verifier": {state.verifier},
+		"code": {code}, "code_verifier": {state.verifier},
 	})
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
 		return managementError(502, "bps_token_request_failed")
@@ -78,5 +80,25 @@ func (p *Plugin) finishBrowserLogin(cfg *settings, input bindingRequest) plugina
 	if status != http.StatusOK || token.protocolCode() != "" {
 		return managementError(403, "bps_browser_authorization_denied")
 	}
-	return p.saveAuthorization(ctx, client, cfg, state, token)
+	return p.saveAuthorization(cfg, state, token)
+}
+
+func browserCallbackCode(raw, redirect, state string) string {
+	callback, err := url.Parse(strings.TrimSpace(raw))
+	expected, redirectErr := url.Parse(redirect)
+	if err != nil || redirectErr != nil || state == "" || callback.Scheme != expected.Scheme ||
+		callback.Host != expected.Host || callback.EscapedPath() != expected.EscapedPath() ||
+		callback.User != nil || callback.Opaque != "" || strings.Contains(raw, "#") {
+		return ""
+	}
+	values, err := url.ParseQuery(callback.RawQuery)
+	if err != nil || len(values["state"]) != 1 || len(values["code"]) != 1 || values.Has("error") ||
+		subtle.ConstantTimeCompare([]byte(values.Get("state")), []byte(state)) != 1 {
+		return ""
+	}
+	code := values.Get("code")
+	if len(code) > 4096 || strings.ContainsAny(code, " \t\r\n") {
+		return ""
+	}
+	return code
 }

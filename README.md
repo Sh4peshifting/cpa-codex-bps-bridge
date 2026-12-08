@@ -1,39 +1,34 @@
 # CPA Codex BPS Bridge
 
-CLIProxyAPI 原生插件。在同一个 CPA 地址上，用专用 Bearer Key 将 Responses 和 Chat Completions 请求送到独立 BPS Provider，客户端保留原来的 Codex 模型名。普通 CPA Key 使用原生路由。BPS 账号由 CPA 在独立凭据池中调度。
+CLIProxyAPI 原生动态插件。它使用独立的 BPS 授权，把支持的 Codex 请求转发至 ChatGPT Excel / Basispoints。普通 CPA 客户端继续使用原生 Codex 路由。使用功能需要服务方允许对应客户端、账号及工作区访问 BPS。
 
-## 配置与使用
+## 快速开始
 
-1. 在支持动态插件的 CLIProxyAPI v8.1.15 中安装插件，然后打开管理面板的 **CPA Codex BPS Bridge** 菜单。选择已有 Codex 账号，发起设备码授权并在服务方页面确认。
-2. 授权验证成功后，在「配置 BPS 转发」中生成并复制专用 CPA Key，选择获准模型。点击「保存并启用转发」。CPA 只保存 Key 的 SHA-256 摘要，并在热加载生效后启用选中账号。
-3. 用页面的「测试 BPS 调用」发出 SSE 请求。收到非空文本和成功完成事件后，页面显示测试完成。客户端也可通过原模型名和专用 Bearer Key 调用 `POST /v1/responses`。
+1. 在支持动态插件的 CLIProxyAPI v8.1.18 中安装插件，打开管理面板的 **CPA Codex BPS Bridge**。
+2. 在「认证文件」选择 Codex 账号并打开「授权」弹窗。可选设备码，或打开浏览器授权地址并粘贴完整回调 URL。
+3. 打开「设置」。在「API 密钥」添加或生成专用 Bearer Key，在「模型目录」选择已授权账号并点「从 Codex 获取」。可以为客户端模型 ID 和思考强度添加映射。
+4. 打开「启用 BPS 转发」，并启用相应认证卡片上的账号。客户端保留原 CPA 地址和 API 路径，使用设置页管理的 BPS 密钥。可在「测试 BPS 调用」发送 SSE 测试。
 
-新安装自动使用内置的 **Codex-Manager / BPS 默认配置**。它通过固定的 HTTPS 端点交换设备码 Token，按 Codex-Manager 的规则比对客户端、账号、可用的用户身份及有效期。默认流程无需填写 OAuth、Issuer、Audience、JWKS 或 WSS。已有自定义签名 JWT 或 Introspection 配置可继续使用。 [配置来源](docs/upstream.md) · [运维说明](docs/operations.md)
+设置页的「BPS 配置信息」只读。原生 Codex 后端提供候选模型及其目录信息。BPS 实际可用范围以独立 BPS 授权及上游响应为准。 [安装、升级和排障](docs/operations.md)
 
 ## 客户端兼容性
 
-| 入口 | 支持范围 |
+| 能力 | 支持范围 |
 | --- | --- |
-| `POST /v1/responses` | SSE 和非流式 JSON。支持完整消息历史、HTTPS 图片 URL、`reasoning_effort`、客户端函数、`custom` 和命名空间工具。每轮最多发出一个客户端工具调用。 |
-| `GET /v1/responses`（WebSocket） | 复用 CPA 的 Responses WebSocket。CPA 在同一连接内展开 `previous_response_id`，插件将展开后的历史发给 BPS。 |
-| `POST /v1/chat/completions` | 流式与非流式文本、HTTPS 图片、串行客户端函数及函数结果。复用 CPA 的 Codex 到 Chat 响应转换。 |
-| 结构化输出 | Responses 的 `text.format` 和 Chat 的 `response_format` 支持 `json_object` 和 `json_schema`。插件先缓冲事件，等完整结果通过本地校验后再发送。不能与本轮工具调用组合。 |
+| HTTP Responses | 流式 SSE 和非流式 JSON，文本及完整多轮历史。 |
+| Responses WebSocket | 由 CPA 在连接内展开历史。普通文本和工具历史可跟随 CPA 切换账号。加密 reasoning 及压缩状态只能发给原账号。 |
+| Chat Completions | 流式和非流式，单 choice。CPA 处理响应转换。 |
+| 模型与思考强度 | 按账号登记候选模型，支持客户端模型 ID 到上游 ID，以及请求强度到上游强度的显式映射。 |
+| 工具 | 已声明的 function、custom 和 namespace。支持 auto、none、required 和指定工具。每轮至多一个经校验的客户端调用，支持随完整历史返回工具结果。 |
+| 图片、结构化输出 | 支持公开 HTTPS 图片 URL、本地校验的 JSON 对象和 JSON Schema。 |
+| 续接与限制 | HTTP 的远端续接 ID、跨连接引用、托管工具、并行执行、内联图片、文件 ID 和自动刷新暂未开放。 |
 
-`include: ["reasoning.encrypted_content"]` 返回上游实际提供的加密内容。后续请求可原样传回带 `encrypted_content` 的 `reasoning` 项。图片由上游读取 HTTPS 地址。HTTP 续接 ID、跨连接引用、图片内联数据、文件 ID、并行工具和托管工具不受支持。 [架构与协议](docs/architecture.md)
+浏览器授权使用 BPS 已登记的 HTTPS 回调。公开参考中没有 BPS 客户端可用的固定 loopback 回调。CPA 原生 Codex 的 localhost 回调绑定的是另一个 OAuth 客户端。如果浏览器未保留含授权码和 state 的完整 HTTPS 回调地址，请使用设备码。 [浏览器授权说明](docs/operations.md#浏览器授权)
 
-自定义 OAuth 也可使用普通浏览器授权。先为自己的 OAuth 客户端注册 CPA 的同源 HTTPS 回调，随后在高级设置填写授权端点和回调地址。默认配置继续提供设备码授权。 [浏览器授权配置](docs/operations.md#浏览器授权)
+Linux amd64 使用官方 CPA v8.1.18 和本地 OAuth / WSS fixture 验证。真实 BPS、原生 Codex 上游目录和 Cloudflare Access 仍待授权环境验证。 [验证记录](docs/verification.md)
 
-Linux amd64 上使用 CPA v8.1.15、实际安装包和本地 OAuth/WSS 服务验证了上述流程。普通 CPA Key 的同名模型请求仍走原生 Codex。真实 BPS 未参与测试。 [验证记录](docs/verification.md)
+## 开发和发布
 
-## 构建
+`go vet ./...`、`go test -race ./...`、`npm ci`、`npm run lint`、`npm test`。官方宿主、管理面板及集成测试入口见 [验证说明](docs/verification.md)。正式 tag 的 CI 构建并核验商店 ZIP 和校验和。
 
-需要 Go 1.26.10 和 C 编译器。页面资源嵌入库内。
-
-```sh
-mkdir -p dist
-CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o dist/cpa-codex-bps-bridge.so ./cmd/bridge
-```
-
-Linux 发布构建使用 manylinux2014 工具链。各平台的宿主实测状态见 [验证与兼容性](docs/verification.md)。正式发布由通过验证的 `vX.Y.Z` tag 触发，产生平台 ZIP 和 `checksums.txt`。 [插件源草稿](docs/store/submission.md)
-
-本项目使用 MIT 许可。 [LICENSE](LICENSE) · [NOTICE](NOTICE) · [上游源码与版本](docs/upstream.md)
+MIT。第三方声明见 [NOTICE](NOTICE)。

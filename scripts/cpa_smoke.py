@@ -4,13 +4,12 @@
 import argparse
 import base64
 import contextlib
-import hashlib
 import http.client
 import http.server
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 import secrets
 import shutil
 import socket
@@ -23,12 +22,12 @@ import time
 import urllib.error
 import urllib.request
 
-from bps_fixture import AUDIENCE, CLIENT_ID, IDENTITY, codex_id_token, mock_bps
+from bps_fixture import BROWSER_REDIRECT, IDENTITY, SECOND_IDENTITY, NATIVE_ACCESS, codex_id_token, mock_bps
 
 PLUGIN = "cpa-codex-bps-bridge"
 MANAGEMENT = f"/v0/management/plugins/{PLUGIN}"
 RESOURCE = f"/v0/resource/plugins/{PLUGIN}/index.html"
-CPA_RELEASE = "8.1.15"
+CPA_RELEASE = "8.1.18"
 
 
 def request(base, path, *, key=None, method="GET", body=None, tls_cafile=None):
@@ -110,16 +109,19 @@ def mock_codex():
 
 
 @contextlib.contextmanager
-def running_cpa(binary, plugins, panel=None, *, setup_ca=None, version="", use_bundled_oauth=False, tls_cert=None):
+def running_cpa(binary, plugins, panel=None, *, bps_proxy="direct"):
     with tempfile.TemporaryDirectory(prefix="cpa-bps-host-") as temp, mock_codex() as upstream:
         upstream_url, upstream_key, handled = upstream
         root = Path(temp)
         auths = root / "auths"
         auths.mkdir()
         fixture = {"type": "codex", "email": "fixture@example.invalid", "expired": "2099-01-01T00:00:00Z",
-                   "account_id": IDENTITY["account_id"], "id_token": codex_id_token(), "proxy_url": "direct"}
+                   "account_id": IDENTITY["account_id"], "id_token": codex_id_token(), "proxy_url": bps_proxy, "access_token": NATIVE_ACCESS}
         for name, disabled in (("active.json", False), ("disabled.json", True), ("second.json", False)):
-            (auths / name).write_text(json.dumps({**fixture, "disabled": disabled}), encoding="utf-8")
+            doc = {**fixture, "disabled": disabled}
+            if name == "second.json":
+                doc.update(account_id=SECOND_IDENTITY["account_id"], id_token=codex_id_token(SECOND_IDENTITY))
+            (auths / name).write_text(json.dumps(doc), encoding="utf-8")
         if panel:
             static = root / "static"
             static.mkdir()
@@ -160,33 +162,13 @@ plugins:
       enabled: true
       page-size: 1
 """, encoding="utf-8")
-        if not use_bundled_oauth:
-            with config.open("a", encoding="utf-8") as file:
-                file.write('      bps-preset: ""\n')
-        if setup_ca:
-            with config.open("a", encoding="utf-8") as file:
-                file.write(f"""      store:
-        schema-version: 1
-        id: {PLUGIN}
-        version: {json.dumps(version)}
-        release-tag: {json.dumps('v' + version)}
-        repository: https://github.com/Sh4peshifting/{PLUGIN}
-        source-url: https://fixture.example.invalid/registry.json
-      local-option: preserve-me
-""")
-        if tls_cert:
-            with config.open("a", encoding="utf-8") as file:
-                file.write(f"tls:\n  enable: true\n  cert: {json.dumps(str(tls_cert))}\n"
-                           f"  key: {json.dumps(str(tls_cert.with_suffix('.key')))}\n")
-        base = f"{'https' if tls_cert else 'http'}://127.0.0.1:{port}"
+        base = f"http://127.0.0.1:{port}"
         env = dict(os.environ)
         for name in ("MANAGEMENT_PASSWORD", "GITHUB_TOKEN", "GH_TOKEN", "MANAGEMENT_STATIC_PATH",
                      "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                      "http_proxy", "https_proxy", "all_proxy"):
             env.pop(name, None)
         env["NO_PROXY"] = "127.0.0.1,localhost"
-        if setup_ca:
-            env["SSL_CERT_FILE"] = str(setup_ca)
         if panel:
             env["MANAGEMENT_STATIC_PATH"] = str(root / "static")
         log_path = root / "cpa.log"
@@ -198,7 +180,7 @@ plugins:
             try:
                 def ready():
                     assert process.poll() is None, "CPA exited during startup"
-                    status, _, headers = request(base, "/v8/management/server/server-id", key=key, tls_cafile=tls_cert)
+                    status, _, headers = request(base, "/v8/management/server/server-id", key=key)
                     assert status == 200 and headers.get("X-CPA-VERSION") == CPA_RELEASE
                     assert "file watcher started" in log_path.read_text(encoding="utf-8", errors="replace")
                 eventually(ready)
@@ -230,13 +212,14 @@ def verify_plugin(base, key, app_key, auths, handled, version):
     status, body, headers = request(base, RESOURCE)
     assert status == 200 and b"Codex" in body
     assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
+    assert request(base, RESOURCE.replace("index.html", "settings.html"))[0] == 200
     assert request(base, RESOURCE + "/accounts")[0] == 404
     path = MANAGEMENT + "/accounts"
     status, page, _ = request(base, path, key=key)
     assert status == 200 and page["total"] == 3 and page["page_size"] == 1, (status, page)
-    assert page["accounts"] == [{"name": "active.json", "status": "active"}], page
+    assert page["accounts"][0]["name"] == "active.json" and page["accounts"][0]["bps"]["state"] == "unbound", page
     status, page, _ = request(base, path + "?q=DISABLED&status=disabled&page=99", key=key)
-    assert status == 200 and page["accounts"] == [{"name": "disabled.json", "status": "disabled"}], (status, page)
+    assert status == 200 and page["accounts"][0]["name"] == "disabled.json" and page["accounts"][0]["status"] == "disabled", (status, page)
     assert page["page"] == 1 and page["total"] == 1
     assert request(base, path + "?page_size=101", key=key)[0] == 400
 
@@ -267,17 +250,7 @@ def verify_plugin(base, key, app_key, auths, handled, version):
         assert status == 200 and page["total"] == 2 and page["page"] == 1, (status, page)
     eventually(account_removed)
     bps_key = secrets.token_urlsafe(32)
-    settings = {
-        "bps-enabled": True,
-        "bps-key-sha256": hashlib.sha256(bps_key.encode()).hexdigest(),
-        "bps-models": ["fixture"],
-        "bps-websocket-url": "wss://127.0.0.1:1/responses",
-        "bps-device-url": "https://127.0.0.1:1/device",
-        "bps-token-url": "https://127.0.0.1:1/token",
-        "bps-introspection-url": "https://127.0.0.1:1/introspect",
-        "bps-client-id": "fixture-client",
-        "bps-audience": "fixture-audience",
-    }
+    settings = {"bps-enabled": True, "bps-api-key-" + "1" * 32: bps_key}
     status, body, _ = request(base, config_path, key=key, method="PATCH", body=settings)
     assert status == 200, (status, body)
 
@@ -311,7 +284,7 @@ def verify_plugin(base, key, app_key, auths, handled, version):
 
 
 
-def verify_client_websocket(base, key):
+def verify_client_websocket(base, key, between_turns=lambda: None):
     address = urlsplit(base)
     with socket.create_connection((address.hostname, address.port), timeout=10) as client, client.makefile("rb") as wire:
         challenge = base64.b64encode(secrets.token_bytes(16)).decode()
@@ -349,6 +322,7 @@ def verify_client_websocket(base, key):
 
         first = turn({"type": "response.create", "model": "fixture", "include": ["reasoning.encrypted_content"],
                       "input": [{"type": "message", "role": "user", "content": "websocket first turn"}]})
+        between_turns()
         turn({"type": "response.create", "previous_response_id": first,
               "input": [{"type": "message", "role": "user", "content": "websocket continuation"}]})
 
@@ -420,22 +394,11 @@ def verify_compatibility(base, bps_key, app_key, upstream_frames):
     verify_client_websocket(base, bps_key)
 
 
-def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mismatch, tls_cert, canceled, auths):
+def verify_bps_oauth(base, management_key, app_key, upstream_frames, mismatch, tls_cert, canceled, selected_identity, auths):
     bps_key = secrets.token_urlsafe(32)
     config = {
-        "bps-enabled": True,
-        "bps-key-sha256": hashlib.sha256(bps_key.encode()).hexdigest(),
-        "bps-models": ["fixture"],
-        "bps-websocket-url": f"wss://{origin}/responses",
+        "bps-enabled": True, "bps-api-key-" + "2" * 32: bps_key,
         "bps-ca-file": str(tls_cert),
-        "bps-device-url": f"https://{origin}/device",
-        "bps-device-poll-url": f"https://{origin}/poll",
-        "bps-device-verification-url": f"https://{origin}/verify",
-        "bps-oauth-redirect-url": f"https://{origin}/callback",
-        "bps-token-url": f"https://{origin}/token?unified=true",
-        "bps-introspection-url": f"https://{origin}/introspect",
-        "bps-client-id": CLIENT_ID,
-        "bps-audience": AUDIENCE,
     }
     assert request(base, MANAGEMENT + "/config", key=management_key, method="PATCH", body=config)[0] == 200
 
@@ -446,10 +409,25 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
     assert status == 200, data
     files = data["files"]
     index = next(f["auth_index"] for f in files if f["name"] == "active.json")
+    second = next(f["auth_index"] for f in files if f["name"] == "second.json")
 
-    def auth(path, **body):
+    def auth(path, selected=index, **body):
         return request(base, MANAGEMENT + "/bps/" + path, key=management_key,
-                       method="POST", body={"auth_index": index, **body})
+                       method="POST", body={"auth_index": selected, **body})
+
+    def browser_auth(selected):
+        status, login, _ = auth("browser/start", selected)
+        params = parse_qs(urlsplit(login["authorization_url"]).query)
+        assert status == 200 and params["redirect_uri"] == [BROWSER_REDIRECT]
+        assert auth("browser/finish", selected, login=login["state"], callback_url=BROWSER_REDIRECT + "?code=x&state=wrong")[0] == 400
+        redirect = BROWSER_REDIRECT + "?" + urlencode({"code": "browser-fixture-code", "state": login["state"]})
+        assert auth("browser/finish", selected, login=login["state"], callback_url=redirect)[0] == 200
+        assert auth("browser/finish", selected, login=login["state"], callback_url=redirect)[0] == 404
+
+    def sync_models(selected):
+        status, candidates, _ = request(base, MANAGEMENT + "/models", key=management_key,
+                                        method="POST", body={"auth_index": selected})
+        assert status == 200 and candidates["catalog"]["models"][0]["id"] == "fixture", (status, candidates)
 
     status, login, _ = auth("start")
     assert status == 200 and login["user_code"] == "TEST-CODE", (status, login)
@@ -463,6 +441,9 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
     time.sleep(login["interval"])
     status, result, _ = auth("poll", login=login["login"])
     assert status == 200 and result["status"] == "bound" and not result["enabled"], (status, result)
+    browser_auth(index)
+    sync_models(index)
+    assert "bps-models" not in request(base, MANAGEMENT + "/config", key=management_key)[1]
     text = {"model": "fixture", "input": "synthetic prompt", "stream": True}
     assert request(base, "/v1/responses", key=bps_key, method="POST", body=text)[0] == 503
 
@@ -523,15 +504,41 @@ def verify_bps_oauth(base, management_key, app_key, origin, upstream_frames, mis
                            body={**functions, "stream": False, "input": "invalid function fixture"})
     assert status == 502, status
     verify_compatibility(base, bps_key, app_key, upstream_frames)
+    mappings = {"bps-model-mappings": {"fixture-alias": "fixture"}, "bps-effort-mappings": {"xhigh": "high"}}
+    assert request(base, MANAGEMENT + "/config", key=management_key, method="PATCH", body=mappings)[0] == 200
+
+    def mapping_ready():
+        status, models, _ = request(base, "/v1/models", key=bps_key)
+        assert status == 200 and {item["id"] for item in models["data"]} == {"fixture", "fixture-alias"}, models
+    eventually(mapping_ready)
+    status, models, _ = request(base, "/v1/models?client_version=0.164.0", key=bps_key)
+    assert status == 200 and {item["slug"] for item in models["models"]} == {"fixture", "fixture-alias"}, models
+    status, body, _ = request(base, "/v1/responses", key=bps_key, method="POST",
+                              body={**text, "model": "fixture-alias", "reasoning": {"effort": "xhigh"}})
+    assert status == 200 and upstream_frames[-1]["model"] == "fixture" and upstream_frames[-1]["reasoning_effort"] == "high", body
+
+    selected_identity.update(SECOND_IDENTITY)
+    browser_auth(second)
+    sync_models(second)
+    assert auth("toggle", second, enabled=True)[0] == 200
+    assert auth("toggle", second, enabled=False)[0] == 200
+
+    def switch_account():
+        assert auth("toggle", enabled=False)[0] == 200
+        assert auth("toggle", second, enabled=True)[0] == 200
+    verify_client_websocket(base, bps_key, switch_account)
+    first, followup = upstream_frames[-2:]
+    assert first["fixture_account"] == IDENTITY["account_id"] and followup["fixture_account"] == SECOND_IDENTITY["account_id"]
+    assert any("websocket first turn" in str(item) for item in followup["input"])
+    assert auth("unbind", second)[0] == 200
     assert auth("toggle", enabled=False)[0] == 200
     (auths / "active.json").unlink()
 
     def credential_cleared():
         status, page, _ = request(base, MANAGEMENT + "/accounts", key=management_key)
         assert status == 200 and page["total"] == 2
-        [credential_path] = auths.glob("cpa-bps-*.json")
-        entry = json.loads(credential_path.read_text(encoding="utf-8"))
-        assert entry["disabled"] and not entry.get("access_token")
+        entries = [json.loads(path.read_text(encoding="utf-8")) for path in auths.glob("cpa-bps-*.json")]
+        assert len(entries) == 2 and all(entry["disabled"] and not entry.get("access_token") for entry in entries)
     eventually(credential_cleared)
     print("CPA dedicated Key, PKCE, mock BPS SSE, Chat, Responses WebSocket replay, tools, images, structured output and cleanup verified")
 
@@ -556,34 +563,9 @@ def main():
                            env=env, check=True)
         verify_plugin(base, key, app_key, auths, handled, args.version)
     if args.mock_bps:
-        with running_cpa(args.cpa, args.plugins, use_bundled_oauth=True) as (base, key, _, _, _):
-            def bundled_ready():
-                status, setup, _ = request(base, MANAGEMENT + "/setup", key=key)
-                assert status == 200 and setup["default_preset"] == "codex-manager-bps", (status, setup)
-                assert not setup["missing"] and not setup["key_configured"] and not setup["fields"]["bps-models"]
-                assert setup["fields"]["bps-verification-mode"] == "codex-manager" and not setup["fields"]["bps-enabled"]
-                status, page, _ = request(base, MANAGEMENT + "/accounts", key=key)
-                assert status == 200 and page["bps_oauth_ready"] and not page["bps_configured"]
-                assert page["accounts"][0]["auth_index"]
-            eventually(bundled_ready)
-        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch, tls_cert, canceled):
-            with running_cpa(args.cpa, args.plugins) as (base, key, app_key, auths, _):
-                verify_bps_oauth(base, key, app_key, origin, frames, mismatch, tls_cert, canceled, auths)
-    if args.browser and args.mock_bps:
-        with tempfile.TemporaryDirectory() as temp, mock_bps(temp, signed=True) as (origin, frames, _, tls_cert, _):
-            with running_cpa(args.cpa, args.plugins, args.panel, setup_ca=tls_cert, version=args.version) as (base, key, app_key, auths, handled):
-                env = {**os.environ, "CPA_TEST_BASE": base, "CPA_TEST_MANAGEMENT_KEY": key, "CPA_TEST_ORDINARY_KEY": app_key,
-                       "CPA_TEST_SETUP_ORIGIN": f"https://{origin}", "CPA_TEST_AUTH_DIR": str(auths)}
-                subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser", "--", "--grep", "first-run setup"],
-                               env=env, check=True)
-                assert handled and len(frames) >= 3
-        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, _, _, tls_cert, _):
-            with running_cpa(args.cpa, args.plugins, setup_ca=tls_cert, version=args.version, tls_cert=tls_cert) as (base, key, _, auths, _):
-                env = {**os.environ, "CPA_TEST_BASE": base, "CPA_TEST_MANAGEMENT_KEY": key,
-                       "CPA_TEST_SETUP_ORIGIN": f"https://{origin}", "CPA_TEST_AUTH_DIR": str(auths),
-                       "CPA_TEST_BROWSER_OAUTH": "1"}
-                subprocess.run(["npm" + (".cmd" if os.name == "nt" else ""), "run", "test:browser", "--", "--grep", "browser OAuth"],
-                               env=env, check=True)
+        with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (proxy, frames, mismatch, tls_cert, canceled, selected_identity):
+            with running_cpa(args.cpa, args.plugins, bps_proxy=proxy) as (base, key, app_key, auths, _):
+                verify_bps_oauth(base, key, app_key, frames, mismatch, tls_cert, canceled, selected_identity, auths)
     print(f"CPA {CPA_RELEASE}: plugin {args.version} loaded, paged and reconfigured successfully")
 
 

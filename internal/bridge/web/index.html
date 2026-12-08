@@ -11,26 +11,26 @@
 <body>
   <main>
     <h1>CPA Codex BPS Bridge</h1>
-    <p class="notice">BPS 使用专用 CPA Key 和独立授权。客户端可继续使用原来的模型名。</p>
-    <p id="message" role="status" aria-live="polite">正在检查 CPA 管理登录状态…</p>
+    <div id="toasts" class="toasts"></div>
+    <p id="loading" class="muted" role="status" hidden>正在验证管理登录…</p>
     <button id="restore-access" class="primary" type="button" hidden>重新登录 Cloudflare Access</button>
-
     <section id="login" class="card" aria-labelledby="login-title" hidden>
       <h2 id="login-title">连接 CPA 管理接口</h2>
       <form id="login-form" method="post" autocomplete="off">
         <label for="key">管理密钥</label>
-        <p id="key-help" class="muted">使用当前 CPA 实例的管理密钥。</p>
-        <input id="key" type="password" autocomplete="off" aria-describedby="key-help" required>
+        <input id="key" type="password" autocomplete="off" required>
         <button class="primary" type="submit">验证并连接</button>
       </form>
     </section>
-
-    <section id="diagnostics" class="card" aria-labelledby="accounts-title" hidden>
+    <nav id="navigation" class="page-nav" aria-label="BPS 插件" hidden>
+      <a id="accounts-link" href="./index.html">认证文件</a>
+      <a id="settings-link" href="./settings.html">设置</a>
+    </nav>
+    <section id="diagnostics" class="workspace" aria-labelledby="accounts-title" hidden>
       <header class="section-header">
         <h2 id="accounts-title">Codex 认证文件</h2>
         <button id="refresh" type="button">刷新</button>
       </header>
-      <p id="oauth-hint" class="muted" hidden></p>
       <form id="search-form" method="post" class="filters">
         <div>
           <label for="search">文件名</label>
@@ -46,31 +46,9 @@
             <option value="unknown">未知</option>
           </select>
         </div>
-        <button class="primary" type="submit">查询</button>
+        <button type="submit">查询</button>
       </form>
-      <section id="device-flow" class="notice" hidden>
-        <h2>BPS 设备码授权</h2>
-        <p>在服务方的授权页输入代码 <strong id="device-code"></strong>，完成后回到此页。</p>
-        <p role="status">等待服务方确认设备授权</p>
-        <a id="verify-link" target="_blank" rel="noopener noreferrer">打开授权页面</a>
-        <button id="cancel-binding" type="button">关闭</button>
-      </section>
-      <section id="browser-flow" class="notice" hidden>
-        <h2>BPS 浏览器授权</h2>
-        <p>在服务方网页确认授权，然后回到此页完成绑定。</p>
-        <a id="browser-authorize-link" target="_blank" rel="noopener noreferrer">打开浏览器授权页面</a>
-        <button id="cancel-browser-binding" type="button">关闭</button>
-      </section>
-      <table>
-        <thead>
-          <tr>
-            <th scope="col">文件名</th>
-            <th scope="col" class="status-column" title="状态来自 CPA 的原生 Codex 认证管理。">原生状态</th>
-            <th scope="col" id="bps-column" hidden>BPS 授权</th>
-          </tr>
-        </thead>
-        <tbody id="rows"></tbody>
-      </table>
+      <div id="rows" class="auth-grid"></div>
       <p id="empty" class="muted" hidden>没有符合条件的 Codex 认证文件。</p>
       <nav class="pagination" aria-label="认证文件分页">
         <span id="page-summary" aria-live="polite"></span>
@@ -80,63 +58,120 @@
         </div>
       </nav>
     </section>
-
-    <section id="forwarding-setup" class="card" aria-labelledby="forwarding-title" hidden>
-      <h2 id="forwarding-title">配置 BPS 转发</h2>
-      <form id="forwarding-form" method="post" autocomplete="off">
-        <p id="forward-account" class="muted"></p>
-        <div class="setup-actions">
-          <button id="generate-key" type="button">生成专用 CPA Key</button>
-          <span id="key-state" class="muted"></span>
+    <section id="settings" aria-label="设置" hidden>
+      <section class="card" aria-labelledby="api-keys-title">
+        <header class="section-header">
+          <h2 id="api-keys-title">API 密钥</h2>
+          <button id="add-api-key" class="primary" type="button">添加密钥</button>
+        </header>
+        <div id="api-keys" class="key-list"></div>
+        <div id="legacy-key" class="notice section-header" hidden>
+          <span>旧版密钥仍可用。旧版只保存了摘要。</span>
+          <button id="remove-legacy-key" type="button">删除旧版密钥</button>
         </div>
-        <div id="key-reveal" class="notice" hidden>
-          <label for="generated-key">专用 CPA Key 只显示一次，请复制保管</label>
-          <input id="generated-key" type="text" autocomplete="off" readonly>
-          <div class="setup-actions">
-            <button id="copy-generated-key" type="button">复制 Key</button>
-            <button id="hide-generated-key" type="button">隐藏 Key</button>
-          </div>
-        </div>
-        <div id="forward-models" hidden>
-          <label for="setup-models">允许的模型</label>
-          <input id="setup-models" list="preset-models" placeholder="输入服务方批准的原模型名，多个用逗号分隔">
-          <datalist id="preset-models"></datalist>
-        </div>
-        <label id="forward-endpoint" hidden>获准的 BPS WebSocket 地址
-          <input id="forward-websocket" maxlength="2048">
+        <label class="switch-row" title="控制新请求能否使用 BPS 转发。">
+          <input id="forwarding" type="checkbox">启用 BPS 转发
         </label>
-        <button class="primary" id="save-forwarding" type="submit" hidden>保存并启用转发</button>
-        <p id="forward-result" role="status" aria-live="polite" hidden></p>
-      </form>
+      </section>
+      <section class="card" aria-labelledby="models-title">
+        <header class="section-header">
+          <h2 id="models-title">模型目录</h2>
+          <button id="sync-models" type="button" disabled>从 Codex 获取</button>
+        </header>
+        <p class="muted">原生 Codex 模型仅作为候选。BPS 的实际可用范围以上游响应为准。</p>
+        <div class="section-header model-picker">
+          <label for="model-account">已授权账号</label>
+          <select id="model-account"></select>
+          <button id="model-prev" type="button" aria-label="上一页账号">上一页</button>
+          <button id="model-next" type="button" aria-label="下一页账号">下一页</button>
+        </div>
+        <p id="model-status" class="muted" role="status"></p>
+        <ul id="models" class="models"></ul>
+      </section>
+      <section class="card" aria-labelledby="mappings-title">
+        <h2 id="mappings-title">模型 / 思考强度映射</h2>
+        <form id="mapping-form" method="post">
+          <fieldset><legend>模型映射</legend>
+            <div id="model-mappings"></div>
+            <button id="add-model-mapping" type="button">添加模型映射</button>
+          </fieldset>
+          <fieldset><legend>思考强度映射</legend>
+            <div id="effort-mappings"></div>
+            <button id="add-effort-mapping" type="button">添加思考强度映射</button>
+          </fieldset>
+          <button class="primary" type="submit">保存映射</button>
+        </form>
+        <datalist id="model-candidates"></datalist>
+        <datalist id="effort-candidates"><option value="none"><option value="minimal"><option value="low"><option value="medium"><option value="high"><option value="xhigh"><option value="max"><option value="ultra"></datalist>
+      </section>
+      <section class="card" aria-labelledby="test-title">
+        <h2 id="test-title">测试 BPS 调用</h2>
+        <form id="test-form" method="post" autocomplete="off">
+          <label for="test-key">API 密钥</label>
+          <input id="test-key" type="password" autocomplete="off" required>
+          <label for="test-model">测试模型</label>
+          <input id="test-model" list="model-candidates" required>
+          <label for="test-prompt">测试提示词</label>
+          <input id="test-prompt" value="只回复 OK" maxlength="2000" required>
+          <button id="send-test" class="primary" type="submit">发送 SSE 测试</button>
+        </form>
+        <pre id="test-output" hidden></pre>
+      </section>
+      <section class="card" aria-labelledby="bps-config-title">
+        <h2 id="bps-config-title">BPS 配置信息</h2>
+        <dl id="bps-config"></dl>
+      </section>
     </section>
-
-    <section id="test-call" class="card" aria-labelledby="test-title" hidden>
-      <h2 id="test-title">测试 BPS 调用</h2>
-      <form id="test-form" method="post" autocomplete="off">
-        <label for="test-model">测试模型</label>
-        <select id="test-model"></select>
-        <label for="test-key">专用 CPA Key</label>
-        <input id="test-key" type="password" autocomplete="off" placeholder="输入已保存的专用 Key">
-        <label for="test-prompt">测试提示词</label>
-        <input id="test-prompt" value="只回复 OK" maxlength="2000" required>
-        <button id="send-test" class="primary" type="submit">发送 SSE 测试</button>
-      </form>
-      <p id="test-result" role="status" aria-live="polite" hidden></p>
-      <pre id="test-output" hidden></pre>
-    </section>
-
-    <details id="setup" class="card" hidden>
-      <summary>高级设置 / 自定义 OAuth</summary>
-      <form id="setup-form" method="post" autocomplete="off">
-        <label for="preset">OAuth 预设</label>
-        <select id="preset"></select>
-        <p id="preset-status" class="muted"></p>
-        <div id="setup-fields" class="setup-fields"></div>
-        <p id="setup-missing" class="muted"></p>
-        <button class="primary" id="save-setup" type="submit">保存并验证生效</button>
-        <p id="setup-result" role="status" aria-live="polite" hidden></p>
-      </form>
-    </details>
   </main>
+  <dialog id="oauth-dialog" aria-labelledby="oauth-title">
+    <div class="toasts"></div>
+    <header class="section-header dialog-header">
+      <div><h2 id="oauth-title">BPS 授权</h2><p id="oauth-account" class="muted"></p></div>
+      <button id="cancel-binding" type="button">关闭</button>
+    </header>
+    <div id="oauth-choices" class="actions">
+      <button id="choose-browser" class="primary" type="button">浏览器授权</button>
+      <button id="choose-device" type="button">设备码授权</button>
+    </div>
+    <p id="oauth-progress" role="status" class="muted" hidden></p>
+    <section id="device-flow" hidden>
+      <ol class="steps">
+        <li><a id="verify-link" target="_blank" rel="noopener noreferrer">打开授权页面</a></li>
+        <li>输入设备码 <output id="device-code"></output> <button id="copy-device-code" type="button">复制</button></li>
+      </ol>
+      <p role="status" class="muted">等待服务方确认设备授权…</p>
+    </section>
+    <section id="browser-flow" hidden>
+      <ol class="steps">
+        <li><a id="browser-authorize-link" target="_blank" rel="noopener noreferrer">打开浏览器授权页面</a></li>
+        <li>授权后，复制地址栏中的完整回调 URL。</li>
+      </ol>
+      <form id="callback-form" method="post" autocomplete="off">
+        <label for="callback-url">回调 URL</label>
+        <input id="callback-url" type="url" name="callback" spellcheck="false" maxlength="8192" required>
+        <button class="primary" type="submit">提交回调</button>
+      </form>
+    </section>
+  </dialog>
+  <dialog id="key-dialog" aria-labelledby="key-dialog-title">
+    <div class="toasts"></div>
+    <h2 id="key-dialog-title">添加密钥</h2>
+    <form id="api-key-form" method="post" autocomplete="off">
+      <label for="api-key-value">API 密钥</label>
+      <input id="api-key-value" type="text" autocomplete="off" spellcheck="false" minlength="32" maxlength="256" required>
+      <div class="actions">
+        <button id="generate-key" type="button">生成密钥</button>
+        <button id="close-key" type="button">取消</button>
+        <button class="primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <h2 id="confirm-title"></h2>
+    <form method="dialog" class="actions">
+      <button value="cancel" autofocus>取消</button>
+      <button value="confirm" class="danger">确认</button>
+    </form>
+  </dialog>
 </body>
 </html>

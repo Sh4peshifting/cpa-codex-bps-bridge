@@ -1,361 +1,331 @@
 import {managementGet, managementPatch, managementPost} from './session.js';
 
-const byID = (id) => document.getElementById(id);
-const fieldSpecs = [
-  ['bps-device-flow', '设备码协议', {rfc8628: 'RFC 8628', 'bps-pkce': 'BPS 设备码 / PKCE'}],
-  ['bps-verification-mode', 'Token 验证方式', {introspection: 'Introspection', jwt: '签名 JWT / JWKS', 'codex-manager': 'Codex-Manager 身份比对'}],
-  ['bps-client-id', 'OAuth Client ID'], ['bps-audience', '预期 Audience'],
-  ['bps-device-url', '设备码地址'], ['bps-device-poll-url', '设备码轮询地址'],
-  ['bps-device-verification-url', '授权验证页'], ['bps-oauth-redirect-url', 'OAuth 回调地址'],
-  ['bps-token-url', 'Token 交换地址'], ['bps-oauth-issuer', '预期签发方（Issuer）'],
-  ['bps-browser-authorize-url', '浏览器授权端点（可选）'], ['bps-browser-redirect-url', '浏览器授权的 CPA HTTPS 回调（可选）'],
-  ['bps-jwks-url', '签名公钥地址（JWKS）'], ['bps-introspection-url', 'Introspection 地址'],
-  ['bps-jwt-workspace-claim', 'JWT 工作区声明', {'': '独立工作区声明', account: '签发方以账号 ID 表示工作区'}],
-  ['bps-websocket-url', 'BPS WebSocket 地址'],
-];
-const labels = new Map([...fieldSpecs, ['bps-models', '允许的模型'], ['bps-key-sha256', '专用 CPA Key']]);
-const pkceFields = ['bps-device-poll-url', 'bps-device-verification-url', 'bps-oauth-redirect-url'];
-const baseRequired = ['bps-client-id', 'bps-device-url', 'bps-token-url'];
+const el = (id) => document.getElementById(id);
+const keyPrefix = 'bps-api-key-';
+const labels = {
+  client_id: 'OAuth 客户端 ID', pkce: 'PKCE 校验方式', authorization_url: '浏览器授权地址', browser_redirect_url: '浏览器回调地址',
+  device_url: '设备码申请地址', device_poll_url: '设备码轮询地址', device_verification_url: '设备码验证页面',
+  device_redirect_url: '设备码交换回调', token_url: 'Token 交换地址', websocket_url: 'BPS WebSocket 地址',
+  models_url: '原生 Codex 模型目录地址',
+};
 
-function option(value, text = value) {
-  return new Option(text, value);
+function button(label, run) {
+  const control = document.createElement('button');
+  control.type = 'button';
+  control.textContent = label;
+  control.addEventListener('click', run);
+  return control;
 }
 
-function feedback(id, message, bad = false) {
-  const node = byID(id);
-  node.hidden = !message;
-  node.textContent = message;
-  node.classList.toggle('error', bad);
-}
-
-export function firstSetup(onSaved, onManagementError) {
-  const panel = byID('setup');
-  const forwarding = byID('forwarding-setup');
-  const test = byID('test-call');
-  const presetControl = byID('preset');
-  const models = byID('setup-models');
-  const testModel = byID('test-model');
-  const testKey = byID('test-key');
-  const revealKey = byID('generated-key');
-  const saveButton = byID('save-setup');
-  const generateButton = byID('generate-key');
-  const forwardButton = byID('save-forwarding');
-  const sendButton = byID('send-test');
-  const missing = byID('setup-missing');
-  const inputs = new Map();
-  for (const [id, title, choices] of fieldSpecs) {
-    const label = document.createElement('label');
-    label.textContent = title;
-    const input = document.createElement(choices ? 'select' : 'input');
-    input.id = id;
-    if (choices) input.replaceChildren(...Object.entries(choices).map(([value, name]) => option(value, name)));
-    else input.maxLength = 2048;
-    label.append(input);
-    byID('setup-fields').append(label);
-    inputs.set(id, input);
-  }
-
-  let session;
-  let presets;
-  let savedKey;
-  let generated;
-  let generatedIsActive;
-  let savedModels;
-  let activeFields;
-  let activeOAuth;
-  let defaultPreset;
-  let account;
-
-  function renderFields(fields) {
-    for (const [name, input] of inputs) {
-      input.value = fields[name] ?? (input instanceof HTMLSelectElement ? input.options[0].value : '');
-    }
-    const selected = presets.find((preset) => preset.id === presetControl.value);
-    byID('preset-status').textContent = !selected ? '' : selected.ready ? '预设已包含服务方批准的参数。' :
-      selected.note ?? '请填入服务方批准的参数。';
-    checkFields();
-  }
-
-  function describeMissing(fields) {
-    missing.textContent = fields.length ? `还需填写 ${fields.map((name) => labels.get(name) ?? name).join('、')}` : '';
-  }
-
-  function checkFields() {
-    const mode = inputs.get('bps-verification-mode');
-    const bundled = presetControl.value === 'codex-manager-bps';
-    mode.querySelector('[value="codex-manager"]').disabled = !bundled;
-    if (!bundled && mode.value === 'codex-manager') mode.value = 'jwt';
-    const pkce = inputs.get('bps-device-flow').value === 'bps-pkce';
-    const jwt = mode.value === 'jwt';
-    const reference = mode.value === 'codex-manager';
-    for (const id of pkceFields) inputs.get(id).parentElement.hidden = !pkce;
-    inputs.get('bps-jwks-url').parentElement.hidden = !jwt;
-    inputs.get('bps-jwt-workspace-claim').parentElement.hidden = !jwt;
-    inputs.get('bps-introspection-url').parentElement.hidden = mode.value !== 'introspection';
-    inputs.get('bps-audience').parentElement.hidden = reference;
-    inputs.get('bps-oauth-issuer').parentElement.hidden = reference;
-    inputs.get('bps-device-flow').disabled = reference;
-    const browserFields = ['bps-browser-authorize-url', 'bps-browser-redirect-url'];
-    for (const id of browserFields) inputs.get(id).parentElement.hidden = reference;
-    for (const name of [...baseRequired, ...pkceFields, 'bps-websocket-url']) inputs.get(name).readOnly = reference;
-    const browser = !reference && browserFields.some((id) => inputs.get(id).value.trim());
-    const authorization = browser ? ['bps-client-id', 'bps-token-url', ...browserFields] : [...baseRequired, ...(pkce ? pkceFields : [])];
-    const required = [...authorization, ...(reference ? [] : ['bps-audience']),
-      ...(jwt ? ['bps-oauth-issuer', 'bps-jwks-url'] : mode.value === 'introspection' ? ['bps-introspection-url'] : [])];
-    describeMissing(required.filter((id) => !inputs.get(id).value.trim()));
-  }
-
-  function hideKey() {
-    byID('key-reveal').hidden = true;
-    revealKey.value = '';
-  }
+export function settingsPage({notify, failure, confirm, copy}) {
+  const panel = el('settings');
+  const keyDialog = el('key-dialog');
+  const account = el('model-account');
+  let session = '';
+  let scope;
+  let modelRead;
+  let idEditing = '';
+  let keys = new Map();
+  let accountPage = 1;
 
   function reset() {
-    session?.controller.abort();
-    session = undefined;
+    scope?.abort();
+    modelRead?.abort();
+    session = '';
+    keys.clear();
+    el('test-key').value = '';
+    el('test-output').textContent = '';
+    el('test-output').hidden = true;
     panel.hidden = true;
-    forwarding.hidden = true;
-    account = undefined;
-    test.hidden = true;
-    testKey.value = '';
-    generated = undefined;
-    generatedIsActive = false;
-    savedKey = false;
-    savedModels = [];
-    hideKey();
-    for (const button of [saveButton, generateButton, forwardButton, sendButton]) button.disabled = false;
-    for (const id of ['setup-result', 'forward-result', 'oauth-hint', 'test-result', 'test-output']) feedback(id, '');
+    if (keyDialog.open) keyDialog.close();
+    for (const id of ['api-keys', 'models', 'model-candidates', 'model-account', 'bps-config', 'model-mappings', 'effort-mappings']) {
+      el(id).replaceChildren();
+    }
   }
 
-  function updateKeyState() {
-    byID('key-state').textContent = generated && !generatedIsActive ? '新 Key 待保存，保存后替换原 Key。' :
-      savedKey ? '已配置专用 Key' : '尚未生成专用 Key';
-    testKey.placeholder = generatedIsActive ? '留空使用本页生成的 Key' : '输入已保存的专用 Key';
-    byID('forward-models').hidden = !savedKey && !generated;
-    forwardButton.hidden = !savedKey && !generated;
-  }
-
-  function updateTestModels(list) {
-    const selected = testModel.value;
-    savedModels = list;
-    testModel.replaceChildren(...list.map((name) => option(name)));
-    if (list.includes(selected)) testModel.value = selected;
-    test.hidden = list.length === 0;
-  }
-
-  function updateOAuthHint() {
-    const action = activeFields['bps-browser-authorize-url'] ? '进行 BPS 授权。' : '进行 BPS 设备码授权。';
-    feedback('oauth-hint', activeOAuth ? `选择一个 Codex 文件${action}` :
-      (defaultPreset ? 'OAuth 配置尚未就绪，请检查高级设置。' : '当前安装包没有经验证的默认 OAuth 预设。已有获准参数时，可在高级设置中配置。'));
-  }
-
-  function beginForwarding(index, name) {
-    account = index;
-    forwarding.hidden = false;
-    byID('forward-account').textContent = `已授权 ${name}`;
-    byID('forward-endpoint').hidden = Boolean(activeFields['bps-websocket-url']);
-    byID('forward-websocket').value = activeFields['bps-websocket-url'] ?? '';
-    models.value = (activeFields['bps-models'] ?? []).join(', ');
-    const preset = presets.find((item) => item.id === activeFields['bps-preset']);
-    const candidates = preset?.model_candidates ?? preset?.fields['bps-models'] ?? [];
-    byID('preset-models').replaceChildren(...candidates.map((model) => option(model)));
-    updateKeyState();
-    feedback('forward-result', '');
-    forwarding.scrollIntoView({block: 'nearest'});
-  }
-
-  async function open(key, status, signal) {
+  async function load(key, selected) {
     reset();
-    const state = {key, controller: new AbortController()};
-    session = state;
-    const data = await managementGet('setup', key, null, signal);
-    if (session !== state || signal.aborted) return;
-    presets = data.presets;
-    defaultPreset = data.default_preset;
-    activeOAuth = status.bps_oauth_ready;
-    activeFields = data.fields;
-    savedKey = data.key_configured;
-    presetControl.replaceChildren(option('', '自定义'), ...presets.map((preset) => option(preset.id, preset.label)));
-    presetControl.value = data.fields['bps-preset'];
-    renderFields(data.fields);
-    updateKeyState();
-    updateTestModels(status.bps_configured ? data.fields['bps-models'] : []);
-    updateOAuthHint();
+    session = key;
+    scope = new AbortController();
+    const {signal} = scope;
     panel.hidden = false;
-    panel.open = false;
-  }
-
-  presetControl.addEventListener('change', () => {
-    const preset = presets.find((item) => item.id === presetControl.value);
-    if (preset) renderFields(preset.fields);
-    else {
-      byID('preset-status').textContent = '';
-      checkFields();
-    }
-  });
-  byID('setup-form').addEventListener('input', checkFields);
-  generateButton.addEventListener('click', async () => {
-    if (!session || !account) return;
-    const state = session;
-    generateButton.disabled = true;
+    panel.setAttribute('aria-busy', 'true');
     try {
-      const key = await managementPost('setup/key', state.key, {}, state.controller.signal);
-      if (session !== state) return;
-      if (!/^[a-f0-9]{64}$/.test(key.digest) || !/^cpa-bps-[a-zA-Z0-9_-]{43}$/.test(key.key)) throw new Error('unexpected_response');
-      generated = key;
-      generatedIsActive = false;
-      revealKey.value = key.key;
-      byID('key-reveal').hidden = false;
-      revealKey.select();
-      updateKeyState();
-    } catch (error) {
-      if (session === state) onManagementError(error);
-    } finally {
-      if (session === state) generateButton.disabled = false;
-    }
-  });
-  byID('hide-generated-key').addEventListener('click', hideKey);
-  byID('copy-generated-key').addEventListener('click', async () => {
-    if (!revealKey.value) return;
-    try {
-      await navigator.clipboard.writeText(revealKey.value);
-      hideKey();
-    } catch {
-      revealKey.select();
-      feedback('forward-result', '请复制已选中的 Key，然后隐藏。');
-    }
-  });
-
-  async function saveConfig(draft, resultID, selectedAccount) {
-    const state = session;
-    const signal = state.controller.signal;
-    saveButton.disabled = true;
-    generateButton.disabled = true;
-    forwardButton.disabled = true;
-    feedback(resultID, '正在验证配置…');
-    try {
-      const validation = await managementPost('setup/validate', state.key, draft, signal);
-      if (session !== state) return;
-      if (validation.missing?.length) {
-        feedback(resultID, `还需填写 ${validation.missing.map((name) => labels.get(name) ?? name).join('、')}`, true);
-        return;
+      const [setup, config] = await Promise.all([
+        managementGet('setup', key, null, signal),
+        managementGet('config', key, null, signal),
+      ]);
+      if (signal.aborted) return;
+      el('forwarding').checked = setup.enabled;
+      renderKeys(config);
+      for (const [name, label] of Object.entries(labels)) {
+        const term = document.createElement('dt');
+        const value = document.createElement('dd');
+        term.textContent = label;
+        value.textContent = setup.configuration[name] || '—';
+        el('bps-config').append(term, value);
       }
-      if (!validation.patch || !validation.fields || !validation.revision) throw new Error('unexpected_response');
-      await managementPatch('config', state.key, validation.patch, signal);
-      feedback(resultID, '配置已保存，正在确认 CPA 热加载…');
-      if (!await waitForReload(state.key, validation.revision, signal)) {
-        if (session === state) {
-          feedback(resultID, '配置已保存，但 CPA 未报告新配置生效。请检查宿主日志并重试保存。', true);
+      for (const kind of ['model', 'effort']) {
+        for (const [from, to] of Object.entries(setup[`${kind}_mappings`] ?? {})) {
+          addMapping(kind, from, to);
         }
-        return;
       }
-      if (session !== state) return;
-      activeFields = validation.fields;
-      activeOAuth = true;
-      if (draft['bps-key-sha256']) savedKey = generatedIsActive = true;
-      updateKeyState();
-      updateOAuthHint();
-      if (selectedAccount) {
-        try {
-          await managementPost('bps/toggle', state.key, {auth_index: selectedAccount, enabled: true}, signal);
-        } catch (error) {
-          if (error.message === 'key' || error.message === 'access') throw error;
-          feedback(resultID, '配置已生效，账号启用失败。请在账号列表检查授权或重试。', true);
-          onSaved();
-          return;
-        }
-        if (session !== state) return;
-        updateTestModels(activeFields['bps-models']);
-        feedback(resultID, '配置已生效，账号已启用。');
-      } else {
-        byID('forward-endpoint').hidden = Boolean(activeFields['bps-websocket-url']);
-        feedback(resultID, '配置已生效。请选择 Codex 文件进行授权。');
-      }
-      onSaved();
+      await loadAccounts(1, selected);
     } catch (error) {
-      if (session !== state) return;
-      if (error.message === 'key' || error.message === 'access') onManagementError(error);
-      else feedback(resultID, error.detail || '无法保存配置，请检查表单和 CPA 管理接口后重试。', true);
+      if (!signal.aborted) failure(error);
     } finally {
-      if (session === state) {
-        saveButton.disabled = false;
-        generateButton.disabled = false;
-        forwardButton.disabled = false;
-      }
+      if (!signal.aborted) panel.removeAttribute('aria-busy');
     }
   }
 
-  byID('setup-form').addEventListener('submit', (event) => {
-    event.preventDefault();
+  function renderKeys(config) {
+    keys = new Map(Object.entries(config ?? {})
+      .filter(([name, value]) => /^bps-api-key-[a-f0-9]{32}$/.test(name) && typeof value === 'string')
+      .map(([name, value]) => [name.slice(keyPrefix.length), value]));
+    el('legacy-key').hidden = !config?.['bps-key-sha256'];
+    const rows = el('api-keys');
+    rows.replaceChildren();
+    for (const [id, key] of keys) {
+      const row = document.createElement('div');
+      row.className = 'key-row';
+      const value = document.createElement('code');
+      value.textContent = `${key.slice(0, 8)}••••••••${key.slice(-4)}`;
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      actions.append(button('复制', () => void copy(key, '已复制 API 密钥。')),
+        button('编辑', () => editKey(id)), button('删除', async () => {
+          if (await confirm('删除这个 API 密钥？')) await saveKey({[keyPrefix + id]: null}, '已删除 API 密钥。');
+        }));
+      row.append(value, actions);
+      rows.append(row);
+    }
+    if (keys.size === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted';
+      empty.textContent = '暂无可管理的 API 密钥。';
+      rows.append(empty);
+    }
+  }
+
+  function editKey(id = '') {
+    idEditing = id;
+    el('key-dialog-title').textContent = id ? '编辑密钥' : '添加密钥';
+    el('api-key-value').value = keys.get(id) ?? '';
+    keyDialog.showModal();
+  }
+
+  async function saveKey(patch, message) {
     if (!session) return;
-    const draft = Object.fromEntries([...inputs].map(([name, input]) => [name, input.value.trim()]));
-    draft['bps-preset'] = presetControl.value;
-    if (draft['bps-device-flow'] !== 'bps-pkce') {
-      draft['bps-device-poll-url'] = '';
-      draft['bps-oauth-redirect-url'] = '';
+    const {signal} = scope;
+    try {
+      await managementPatch('config', session, patch, signal);
+      const config = await managementGet('config', session, null, signal);
+      if (signal.aborted) return;
+      renderKeys(config);
+      if (keyDialog.open) keyDialog.close();
+      notify(message);
+    } catch (error) {
+      if (!signal.aborted) failure(error);
     }
-    if (draft['bps-verification-mode'] !== 'jwt') draft['bps-jwt-workspace-claim'] = '';
-    if (draft['bps-verification-mode'] === 'codex-manager') {
-      for (const key of ['bps-audience', 'bps-oauth-issuer', 'bps-jwks-url', 'bps-introspection-url',
-        'bps-browser-authorize-url', 'bps-browser-redirect-url']) draft[key] = '';
+  }
+
+  async function loadAccounts(page, selected) {
+    const {signal} = scope;
+    const response = await managementGet('accounts', session, new URLSearchParams({page, status: 'active'}), signal);
+    if (signal.aborted) return;
+    accountPage = response.page;
+    account.replaceChildren(new Option('选择账号', ''));
+    for (const entry of response.accounts) {
+      if (['enabled', 'disabled'].includes(entry.bps?.state)) account.add(new Option(entry.name, entry.auth_index));
     }
-    void saveConfig(draft, 'setup-result');
-  });
+    if (selected && ![...account.options].some((option) => option.value === selected.index)) {
+      account.add(new Option(selected.name, selected.index));
+    }
+    account.value = selected?.index ?? '';
+    if (!account.value) account.selectedIndex = account.options.length > 1 ? 1 : 0;
+    el('model-prev').disabled = accountPage <= 1;
+    el('model-next').disabled = accountPage >= response.pages;
+    await loadModels(false);
+  }
 
-  byID('forwarding-form').addEventListener('submit', (event) => {
-    event.preventDefault();
-    if (!session || !account) return;
-    const draft = {'bps-enabled': true, 'bps-models': models.value.trim().split(/[\s,，]+/).filter(Boolean)};
-    if (generated && !generatedIsActive) draft['bps-key-sha256'] = generated.digest;
-    if (!byID('forward-endpoint').hidden) draft['bps-websocket-url'] = byID('forward-websocket').value.trim();
-    void saveConfig(draft, 'forward-result', account);
-  });
+  async function loadModels(refresh) {
+    modelRead?.abort();
+    modelRead = new AbortController();
+    const {signal} = modelRead;
+    const index = account.value;
+    const sync = el('sync-models');
+    const output = el('model-status');
+    sync.disabled = true;
+    if (!refresh) {
+      el('models').replaceChildren();
+      el('model-candidates').replaceChildren();
+      output.textContent = index ? '正在读取模型目录…' : '请选择已授权账号。';
+    }
+    if (!index) return;
+    try {
+      const query = {auth_index: index};
+      const result = refresh ? await managementPost('models', session, query, signal) :
+        await managementGet('models', session, new URLSearchParams(query), signal);
+      if (signal.aborted) return;
+      const items = result.catalog?.models ?? [];
+      el('models').replaceChildren(...items.map((model) => {
+        const row = document.createElement('li');
+        const name = document.createElement('code');
+        name.textContent = model.id;
+        const detail = document.createElement('span');
+        detail.className = 'muted';
+        detail.textContent = [model.name !== model.id && model.name, model.efforts?.join(' / ')].filter(Boolean).join(' · ');
+        row.append(name, detail);
+        return row;
+      }));
+      el('model-candidates').replaceChildren(...items.map(({id}) => new Option(id, id)));
+      output.textContent = result.catalog
+        ? `${items.length} 个候选模型 · ${new Date(result.catalog.fetched_at).toLocaleString()}`
+        : '尚未获取模型目录。';
+      if (refresh) notify('已从原生 Codex 获取模型目录。');
+      if (!el('test-model').value && items.length > 0) el('test-model').value = items[0].id;
+    } catch (error) {
+      if (!signal.aborted) {
+        if (!refresh) output.textContent = '无法读取模型目录。';
+        failure(error);
+      }
+    } finally {
+      if (!signal.aborted) sync.disabled = false;
+    }
+  }
 
-  byID('test-form').addEventListener('submit', async (event) => {
+  function addMapping(kind, from = '', to = '') {
+    const row = document.createElement('div');
+    row.className = 'mapping-row';
+    const source = document.createElement('input');
+    const destination = document.createElement('input');
+    source.placeholder = kind === 'model' ? '客户端模型 ID' : '请求思考强度';
+    destination.placeholder = kind === 'model' ? '上游模型 ID' : '上游思考强度';
+    for (const [input, value] of [[source, from], [destination, to]]) {
+      input.value = value;
+      input.maxLength = 128;
+      input.required = true;
+      input.setAttribute('aria-label', input.placeholder);
+    }
+    destination.setAttribute('list', kind === 'model' ? 'model-candidates' : 'effort-candidates');
+    if (kind === 'effort') source.setAttribute('list', 'effort-candidates');
+    row.append(source, destination, button('移除', () => row.remove()));
+    el(`${kind}-mappings`).append(row);
+  }
+
+  el('add-api-key').addEventListener('click', () => editKey());
+  el('close-key').addEventListener('click', () => keyDialog.close());
+  keyDialog.addEventListener('close', () => { el('api-key-value').value = ''; });
+  el('generate-key').addEventListener('click', async () => {
+    try {
+      const {key} = await managementPost('setup/key', session, {}, scope.signal);
+      if (keyDialog.open) el('api-key-value').value = key;
+    } catch (error) {
+      failure(error);
+    }
+  });
+  el('api-key-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!session || !savedModels.includes(testModel.value)) return;
-    const state = session;
-    const key = testKey.value.trim() || (generatedIsActive ? generated?.key : '');
-    if (!key) {
-      feedback('test-result', '请输入专用 CPA Key。', true);
+    const value = el('api-key-value').value.trim();
+    if (!/^[A-Za-z0-9._~+/=-]{32,256}$/.test(value)) {
+      notify('请输入 32 至 256 位 URL 安全字符。', true);
       return;
     }
-    testKey.value = '';
-    sendButton.disabled = true;
-    feedback('test-output', '');
-    feedback('test-result', '正在验证专用 Key 和 BPS 模型…');
+    if ([...keys].some(([id, other]) => id !== idEditing && other === value)) {
+      notify('这个 API 密钥已存在。', true);
+      return;
+    }
+    const id = idEditing || Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    const submit = event.submitter;
+    submit.disabled = true;
     try {
-      const model = testModel.value;
-      const signal = state.controller.signal;
-      const catalog = await callerFetch('/v1/models', key, signal);
-      if (!catalog.ok || !(await catalog.json()).data?.some((item) => item.id === model && item.owned_by === 'cpa-bps')) {
-        throw new Error('专用 Key 或 BPS 模型不可用。请确认全局开关和账号已启用，再重试。');
-      }
-      feedback('test-result', '测试请求已发送，等待 BPS SSE…');
-      await streamTest(key, model, byID('test-prompt').value, signal);
-      if (session === state) feedback('test-result', '测试完成。');
-    } catch (error) {
-      if (session === state) feedback('test-result', `测试失败。${error instanceof TypeError ? '无法读取 CPA 响应。' : error.message}`, true);
+      await saveKey({[keyPrefix + id]: value}, '已保存 API 密钥。');
     } finally {
-      if (session === state) sendButton.disabled = false;
+      submit.disabled = false;
     }
   });
-
-  return {open, reset, beginForwarding};
-}
-
-async function waitForReload(key, revision, signal) {
-  const until = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
-  while (!until.aborted) {
+  el('remove-legacy-key').addEventListener('click', async () => {
+    if (await confirm('删除旧版 API 密钥？')) await saveKey({'bps-key-sha256': null}, '已删除旧版密钥。');
+  });
+  el('forwarding').addEventListener('change', async ({target}) => {
+    const enabled = target.checked;
+    target.disabled = true;
     try {
-      const status = await managementGet('status', key, null, until);
-      if (status.setup_revision === revision) return true;
+      await managementPatch('config', session, {'bps-enabled': enabled}, scope.signal);
+      notify(enabled ? '已启用 BPS 转发。' : '已停用 BPS 转发。');
     } catch (error) {
-      if (error.message === 'access' || error.message === 'key') throw error;
+      target.checked = !enabled;
+      failure(error);
+    } finally {
+      target.disabled = false;
     }
-    if (!until.aborted) await new Promise((done) => setTimeout(done, 250));
+  });
+  for (const kind of ['model', 'effort']) {
+    el(`add-${kind}-mapping`).addEventListener('click', () => addMapping(kind));
   }
-  return false;
+  el('mapping-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const patch = {};
+    for (const kind of ['model', 'effort']) {
+      const mapping = Object.create(null);
+      for (const row of el(`${kind}-mappings`).children) {
+        const [from, to] = [...row.querySelectorAll('input')].map((input) => input.value.trim());
+        const valid = kind === 'model' ? /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/ : /^(none|minimal|low|medium|high|xhigh|max|ultra)$/;
+        if (!valid.test(from) || !valid.test(to) || from in mapping || Object.keys(mapping).length === 100) {
+          notify('映射值无效、重复或超过 100 条。', true);
+          return;
+        }
+        mapping[from] = to;
+      }
+      patch[`bps-${kind}-mappings`] = mapping;
+    }
+    const submit = event.submitter;
+    submit.disabled = true;
+    try {
+      await managementPatch('config', session, patch, scope.signal);
+      notify('已保存映射。');
+    } catch (error) {
+      failure(error);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  el('test-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const key = el('test-key').value.trim();
+    const model = el('test-model').value.trim();
+    const output = el('test-output');
+    const send = event.submitter;
+    const pageSignal = scope.signal;
+    const signal = AbortSignal.any([pageSignal, AbortSignal.timeout(120_000)]);
+    el('test-key').value = '';
+    output.textContent = '';
+    output.hidden = true;
+    send.disabled = true;
+    try {
+      if (!/^[A-Za-z0-9._~+/=-]{32,256}$/.test(key)) throw new Error('请输入 BPS API 密钥。');
+      const catalog = await callerFetch('/v1/models', key, signal);
+      if (!catalog.ok || !(await catalog.json()).data?.some((item) => item.id === model && item.owned_by === 'cpa-bps')) {
+        throw new Error('API 密钥或 BPS 模型不可用。请核对转发开关和账号状态。');
+      }
+      await streamTest(key, model, el('test-prompt').value, signal, (text) => {
+        output.textContent = text;
+        output.hidden = false;
+      });
+      notify('BPS 测试完成。');
+    } catch (error) {
+      if (!pageSignal.aborted && !panel.hidden) {
+        notify(error instanceof TypeError ? '无法读取 CPA 测试响应。' : error.message, true);
+      }
+    } finally {
+      send.disabled = false;
+    }
+  });
+  account.addEventListener('change', () => void loadModels(false));
+  el('sync-models').addEventListener('click', () => void loadModels(true));
+  el('model-prev').addEventListener('click', () => void loadAccounts(accountPage - 1).catch(failure));
+  el('model-next').addEventListener('click', () => void loadAccounts(accountPage + 1).catch(failure));
+  return {load, reset};
 }
 
 function callerFetch(path, key, signal, body) {
@@ -365,7 +335,7 @@ function callerFetch(path, key, signal, body) {
     headers, signal, credentials: 'same-origin', redirect: 'manual', cache: 'no-store', referrerPolicy: 'no-referrer'});
 }
 
-async function streamTest(key, model, input, signal) {
+async function streamTest(key, model, input, signal, display) {
   const response = await callerFetch('/v1/responses', key, signal, {model, input, stream: true});
   if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream') || !response.body) {
     throw new Error(`CPA 返回了非 SSE 响应（HTTP ${response.status}）。`);
@@ -389,7 +359,7 @@ async function streamTest(key, model, input, signal) {
         catch { throw new Error('CPA 返回了无效的 SSE 事件。'); }
         if (event.type === 'response.output_text.delta' && typeof event.delta === 'string') {
           text = (text + event.delta).slice(0, 1 << 20);
-          feedback('test-output', text);
+          display(text);
         }
         if (event.error || ['error', 'response.failed', 'response.incomplete'].includes(event.type)) {
           const code = event.error?.code ?? event.code;
@@ -400,7 +370,7 @@ async function streamTest(key, model, input, signal) {
             const output = event.response.output?.flatMap((item) => item.type === 'message' ? item.content ?? [] : []) ?? [];
             const finalText = output.filter((part) => part.type === 'output_text').map((part) => part.text).join('');
             text = finalText.slice(0, 1 << 20);
-            feedback('test-output', text);
+            display(text);
           }
           if (!text.trim()) throw new Error('BPS 已完成，但没有返回非空文本。');
           return;

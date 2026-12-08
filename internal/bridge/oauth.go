@@ -79,45 +79,6 @@ func (failure oauthFailure) protocolCode() string {
 	return value
 }
 
-type introspectionReply struct {
-	Active   bool            `json:"active"`
-	ClientID string          `json:"client_id"`
-	Audience json.RawMessage `json:"aud"`
-	Issuer   string          `json:"iss"`
-	Subject  string          `json:"sub"`
-	Expires  int64           `json:"exp"`
-	accountIdentity
-}
-
-func identityFromCodexFile(raw, fileAccount string) accountIdentity {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
-		return accountIdentity{}
-	}
-	body, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return accountIdentity{}
-	}
-	var claims struct {
-		Auth struct {
-			Account   string `json:"chatgpt_account_id"`
-			User      string `json:"chatgpt_user_id"`
-			Workspace string `json:"workspace_id"`
-		} `json:"https://api.openai.com/auth"`
-	}
-	if json.Unmarshal(body, &claims) != nil ||
-		(fileAccount != "" && fileAccount != claims.Auth.Account) {
-		return accountIdentity{}
-	}
-	workspace := claims.Auth.Workspace
-	if workspace == "" {
-		// The selected ChatGPT account ID identifies the workspace in native
-		// Codex credentials without a separate workspace claim.
-		workspace = claims.Auth.Account
-	}
-	return accountIdentity{claims.Auth.Account, claims.Auth.User, workspace}
-}
-
 func formRequest[T any](ctx context.Context, client *http.Client, endpoint string, data url.Values) (T, int, error) {
 	return oauthRequest[T](ctx, client, endpoint, "application/x-www-form-urlencoded", strings.NewReader(data.Encode()))
 }
@@ -147,75 +108,24 @@ func oauthRequest[T any](ctx context.Context, client *http.Client, endpoint, med
 	return result, resp.StatusCode, nil
 }
 
-func audienceMatches(raw json.RawMessage, expected string) bool {
-	var one string
-	if json.Unmarshal(raw, &one) == nil {
-		return one == expected
-	}
-	var many []string
-	if json.Unmarshal(raw, &many) != nil {
-		return false
-	}
-	for _, aud := range many {
-		if aud == expected {
-			return true
-		}
-	}
-	return false
-}
-
-func verifyToken(ctx context.Context, client *http.Client, cfg *settings, token tokenReply, expected accountIdentity, now time.Time) (time.Time, error) {
+func verifyToken(cfg *settings, token tokenReply, expected accountIdentity, now time.Time) (time.Time, error) {
 	if !strings.EqualFold(token.Type, "Bearer") || token.Token == "" || len(token.Token) > 32<<10 ||
 		strings.ContainsAny(token.Token, " \t\r\n") {
 		return time.Time{}, errTokenProof
 	}
-	if cfg.verifyMode == codexManagerMode {
-		return verifyCodexManagerToken(token, cfg.clientID, expected, now)
-	}
-	if token.ExpiresIn < 0 || token.ExpiresIn > 365*24*60*60 {
-		return time.Time{}, errTokenProof
-	}
-	var expiry time.Time
-	if cfg.verifyMode == "jwt" {
-		var err error
-		expiry, err = verifySignedToken(ctx, client, cfg, token.Token, expected, now)
-		if err != nil {
-			return time.Time{}, err
-		}
-	} else {
-		proof, status, err := formRequest[introspectionReply](ctx, client, cfg.introspect,
-			url.Values{"token": {token.Token}, "client_id": {cfg.clientID}})
-		if err != nil || status != 200 {
-			return time.Time{}, errTokenVerifier
-		}
-		if !proof.Active || proof.ClientID != cfg.clientID || !audienceMatches(proof.Audience, cfg.audience) ||
-			(cfg.issuer != "" && proof.Issuer != cfg.issuer) || proof.Subject == "" {
-			return time.Time{}, errTokenProof
-		}
-		if !proof.accountIdentity.complete() || proof.accountIdentity != expected {
-			return time.Time{}, errTokenMismatch
-		}
-		expiry = time.Unix(proof.Expires, 0)
-	}
-	if cap := now.Add(time.Duration(token.ExpiresIn) * time.Second); token.ExpiresIn > 0 && cap.Before(expiry) {
-		expiry = cap
-	}
-	if !expiry.After(now) {
-		return time.Time{}, errTokenExpired
-	}
-	return expiry, nil
+	return verifyCodexManagerToken(token, cfg.clientID, expected, now)
 }
 
 type bindingRequest struct {
-	AuthIndex string `json:"auth_index"`
-	Login     string `json:"login"`
-	Enabled   *bool  `json:"enabled"`
-	Code      string `json:"code"`
+	AuthIndex   string `json:"auth_index"`
+	Login       string `json:"login"`
+	Enabled     *bool  `json:"enabled"`
+	CallbackURL string `json:"callback_url"`
 }
 
 func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	var input bindingRequest
-	if len(req.Body) > 8192 || json.Unmarshal(req.Body, &input) != nil || len(input.AuthIndex) > 128 || len(input.Login) > 128 {
+	if len(req.Body) > 20<<10 || json.Unmarshal(req.Body, &input) != nil || len(input.AuthIndex) > 128 || len(input.Login) > 128 {
 		return managementError(400, "invalid_binding_request")
 	}
 	p.bindingMu.Lock()
@@ -230,6 +140,11 @@ func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 		return p.startBrowserLogin(cfg, input.AuthIndex)
 	case management + "/bps/browser/finish":
 		return p.finishBrowserLogin(cfg, input)
+	case management + "/bps/cancel":
+		if state := p.logins[input.Login]; state != nil && state.index == input.AuthIndex {
+			delete(p.logins, input.Login)
+		}
+		return managementJSON(200, map[string]string{"status": "canceled"})
 	case management + "/bps/unbind":
 		for handle, state := range p.logins {
 			if state.index == input.AuthIndex {
@@ -256,9 +171,12 @@ func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 			if !cfg.configured() {
 				return managementError(409, "bps_forwarding_not_configured")
 			}
-			id, proxy, err := p.codexIdentity(input.AuthIndex, cfg.verifyMode)
+			id, proxy, err := p.codexIdentity(input.AuthIndex)
 			if err != nil || id != cred.Identity || !cred.matchesOAuth(cfg) || !cred.Expires.After(time.Now()) {
 				return managementError(409, "bps_reauthorization_required")
+			}
+			if len(cred.availableModels(cfg)) == 0 {
+				return managementError(409, "bps_native_models_required")
 			}
 			if cred.Endpoint != "" && cred.Endpoint != cfg.websocket {
 				return managementError(409, "bps_upstream_changed")
@@ -281,7 +199,7 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 	if !cfg.deviceReady() {
 		return managementError(409, "bps_oauth_not_configured")
 	}
-	identity, proxy, err := p.codexIdentity(index, cfg.verifyMode)
+	identity, proxy, err := p.codexIdentity(index)
 	if err != nil {
 		return managementError(409, "codex_identity_unavailable")
 	}
@@ -304,7 +222,7 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 		return managementError(403, "bps_device_authorization_disabled")
 	}
 	if err != nil || status != 200 || code != "" || resp.DeviceCode == "" || resp.UserCode == "" ||
-		!cfg.approvedVerificationURL(resp.VerificationURI) || resp.ExpiresIn < 1 || resp.ExpiresIn > 1800 ||
+		resp.ExpiresIn < 1 || resp.ExpiresIn > 1800 ||
 		resp.Interval < 0 || resp.Interval > 300 || len(resp.UserCode) > 128 || len(resp.DeviceCode) > 4096 {
 		return managementError(502, "bps_device_authorization_failed")
 	}
@@ -334,22 +252,7 @@ func safeVerificationURL(raw string) bool {
 		u.User == nil && u.Opaque == "" && u.Fragment == ""
 }
 
-func (cfg *settings) approvedVerificationURL(raw string) bool {
-	if !safeVerificationURL(raw) {
-		return false
-	}
-	if cfg.verifyURL != "" {
-		return raw == cfg.verifyURL
-	}
-	browser, _ := url.Parse(raw)
-	issuer, _ := url.Parse(cfg.deviceEndpoint)
-	return strings.EqualFold(browser.Host, issuer.Host)
-}
-
 func (cfg *settings) requestDeviceCode(ctx context.Context, client *http.Client) (deviceReply, int, error) {
-	if cfg.deviceFlow == "rfc8628" {
-		return formRequest[deviceReply](ctx, client, cfg.deviceEndpoint, url.Values{"client_id": {cfg.clientID}})
-	}
 	prompt, status, err := jsonRequest[struct {
 		ID       string          `json:"device_auth_id"`
 		Code     string          `json:"user_code"`
@@ -382,7 +285,7 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 		return pollPending(state, now)
 	}
 	state.nextPoll = now.Add(state.interval)
-	expected, proxy, err := p.codexIdentity(index, cfg.verifyMode)
+	expected, proxy, err := p.codexIdentity(index)
 	if err != nil || expected != state.identity {
 		delete(p.logins, handle)
 		return managementError(409, "codex_identity_changed")
@@ -420,19 +323,16 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 		}
 		return managementError(403, "bps_device_authorization_denied")
 	}
-	return p.saveAuthorization(ctx, client, cfg, state, token)
+	return p.saveAuthorization(cfg, state, token)
 }
 
-func (p *Plugin) saveAuthorization(ctx context.Context, client *http.Client, cfg *settings, state *loginState, token tokenReply) pluginapi.ManagementResponse {
+func (p *Plugin) saveAuthorization(cfg *settings, state *loginState, token tokenReply) pluginapi.ManagementResponse {
 	expected, index := state.identity, state.index
-	expiry, err := verifyToken(ctx, client, cfg, token, expected, time.Now())
+	expiry, err := verifyToken(cfg, token, expected, time.Now())
 	if err != nil {
-		if errors.Is(err, errTokenVerifier) {
-			return managementError(502, err.Error())
-		}
 		return managementError(403, err.Error())
 	}
-	current, currentProxy, err := p.codexIdentity(index, cfg.verifyMode)
+	current, currentProxy, err := p.codexIdentity(index)
 	if err != nil || current != expected {
 		return managementError(409, "codex_identity_changed")
 	}
@@ -444,11 +344,10 @@ func (p *Plugin) saveAuthorization(ctx context.Context, client *http.Client, cfg
 		return managementError(409, "bps_authorization_configuration_changed")
 	}
 	cred := credential{Type: provider, BoundIndex: index, Identity: expected, Token: token.Token,
-		ClientID: cfg.clientID, Audience: cfg.audience, Introspection: cfg.introspect, Issuer: cfg.issuer,
-		JWKS: cfg.jwks, VerifyMode: cfg.verifyMode, WorkspaceClaim: cfg.workspaceClaim, Endpoint: state.cfg.websocket,
-		Expires: expiry, ProxyURL: currentProxy, Disabled: true}
-	if cfg.verifyMode == codexManagerMode || state.verifier != "" {
-		cred.TokenEndpoint = cfg.tokenEndpoint
+		ClientID: cfg.clientID, VerifyMode: codexManagerMode, Endpoint: cfg.websocket,
+		TokenEndpoint: cfg.tokenEndpoint, Expires: expiry, ProxyURL: currentProxy, Disabled: true}
+	if previous, err := p.credentialFor(index); err == nil && previous.Identity == expected && previous.matchesOAuth(cfg) {
+		cred.Catalog = previous.Catalog
 	}
 	if p.writeCredential(cred) != nil {
 		return managementError(503, "bps_credential_save_failed")
@@ -462,14 +361,6 @@ func pollPending(state *loginState, now time.Time) pluginapi.ManagementResponse 
 }
 
 func (cfg *settings) exchangeDeviceCode(ctx context.Context, client *http.Client, state *loginState) (tokenReply, int, error) {
-	if cfg.deviceFlow == "rfc8628" {
-		token, status, err := formRequest[tokenReply](ctx, client, cfg.tokenEndpoint, url.Values{
-			"grant_type": {"urn:ietf:params:oauth:grant-type:device_code"},
-			"client_id":  {cfg.clientID}, "device_code": {state.deviceCode},
-		})
-		token.polling = true
-		return token, status, err
-	}
 	grant, status, err := jsonRequest[struct {
 		Code      string `json:"authorization_code"`
 		Verifier  string `json:"code_verifier"`

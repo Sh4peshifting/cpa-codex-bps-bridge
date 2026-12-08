@@ -52,8 +52,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		switch req.Path {
 		case management + "/setup/key":
 			return generateSetupKey()
-		case management + "/setup/validate":
-			return p.validateSetup(req.Body)
+		case management + "/models":
+			return p.refreshModels(req.Body)
 		}
 	}
 	if req.Method == http.MethodPost && strings.HasPrefix(req.Path, management+"/bps/") {
@@ -66,6 +66,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 		return serveResource(asset)
 	}
 	switch req.Path {
+	case management + "/models":
+		return p.cachedModels(req.Query.Get("auth_index"))
 	case management + "/setup":
 		return p.setup()
 	case management + "/status":
@@ -78,7 +80,6 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 			"version": p.version, "tested_host": testedHost,
 			"bps_available": cfg.enabled, "bps_status": status,
 			"bps_configured": cfg.configured(), "bps_oauth_ready": cfg.oauthReady(), "page_size": cfg.pageSize,
-			"setup_revision": cfg.setupRevision(),
 		})
 	case management + "/accounts":
 		cfg := p.settings.Load()

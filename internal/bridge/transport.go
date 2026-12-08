@@ -3,6 +3,7 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,11 +41,12 @@ type streamMessage struct {
 }
 
 type generation struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	conn       *websocket.Conn
-	functions  map[string]string
-	structured *structuredOutput
+	ctx            context.Context
+	cancel         context.CancelFunc
+	conn           *websocket.Conn
+	tools          toolPlan
+	rememberOpaque func([sha256.Size]byte)
+	structured     *structuredOutput
 }
 
 func (cfg *settings) proxyForAccount(accountProxy string) string {
@@ -146,7 +149,7 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 	if !ok {
 		model = req.Model
 	}
-	if (req.SourceFormat != responses && req.SourceFormat != chat) || !cfg.hasModel(model) || req.Alt != "" {
+	if (req.SourceFormat != responses && req.SourceFormat != chat) || !modelName.MatchString(model) || req.Alt != "" {
 		return failure(400, "bps_unsupported", "this BPS model or operation is unavailable")
 	}
 	requestID, _ := req.Metadata["request_id"].(string)
@@ -157,7 +160,10 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 	if !ok || cred.Disabled || !cred.matchesSettings(cfg) || !cred.Expires.After(time.Now()) {
 		return failure(401, "bps_reauthorization_required", "BPS authorization has expired or is unavailable")
 	}
-	id, proxy, err := p.codexIdentity(cred.BoundIndex, cfg.verifyMode)
+	if !slices.ContainsFunc(cred.availableModels(cfg), func(candidate discoveredModel) bool { return candidate.ID == model }) {
+		return failure(400, "bps_model_unavailable", "the selected Codex account does not list this BPS model candidate")
+	}
+	id, proxy, err := p.codexIdentity(cred.BoundIndex)
 	if err != nil || id != cred.Identity {
 		return failure(403, "bps_binding_invalid", "the linked Codex account identity is unavailable or changed")
 	}
@@ -171,14 +177,18 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 			return failure(400, "bps_unsupported_request", err.Error())
 		}
 	}
-	frame, err := prepareFrame(raw, model)
+	frame, err := prepareMappedFrame(raw, model, cfg, cfg.callerKey(req.Metadata)+"/"+cred.BoundIndex)
 	if err != nil {
 		return failure(400, "bps_unsupported_request", err.Error())
 	}
 	session, _ := req.Metadata["execution_session_id"].(string)
+	challenge := req.Headers.Get("Sec-WebSocket-Key")
 	if session != "" || websocketUpgrade(req.Headers) {
-		if !p.sockets.bind(req.Headers.Get("Sec-WebSocket-Key"), cfg.keyHash, session, cred, time.Now()) {
-			return failure(409, "bps_websocket_account_changed", "BPS WebSocket session expired or its authorized account changed; start a new connection")
+		switch p.sockets.bind(challenge, cfg.callerKey(req.Metadata), session, cred, frame.opaque, time.Now()) {
+		case socketInvalid:
+			return failure(403, "bps_websocket_session_invalid", "BPS WebSocket session expired or the caller key changed")
+		case socketOpaqueHistory:
+			return failure(400, "bps_websocket_history_unavailable", "resend the full conversation without account-bound encrypted items")
 		}
 	}
 	if _, exists := p.dispatched.Load(requestID); exists {
@@ -234,7 +244,12 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 		cancel()
 		return failure(502, "bps_send_failed", "BPS request delivery failed")
 	}
-	return &generation{ctx: ctx, cancel: cancel, conn: conn, functions: frame.functions, structured: frame.structured}, nil
+	run := &generation{ctx: ctx, cancel: cancel, conn: conn, tools: frame.tools, structured: frame.structured}
+	if session != "" {
+		owner := socketOwner{cred.BoundIndex, cred.Identity}
+		run.rememberOpaque = func(digest [sha256.Size]byte) { p.sockets.remember(challenge, session, owner, digest) }
+	}
+	return run, nil
 }
 
 func (p *Plugin) dialGeneration(ctx context.Context, address string, opts *websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
@@ -293,7 +308,7 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 		return nil, &pluginabi.Error{HTTPStatus: status, Code: code, Message: message}
 	}
 	total, sequence := 0, 0
-	relay := functionRelay{allowed: g.functions}
+	relay := functionRelay{allowed: g.tools.allowed, required: g.tools.required}
 	deliver := emit
 	var buffered [][]byte
 	if g.structured != nil {
@@ -378,8 +393,10 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 				}
 				if event.Type == "response.output_item.added" {
 					err = relay.start(native, *event.OutputIndex)
-				} else {
-					_, err = relay.finish(native, *event.OutputIndex, send)
+				} else if relay.started.ID == "" {
+					err = relay.start(native, *event.OutputIndex)
+				} else if native.ID != relay.started.ID || *event.OutputIndex != relay.index {
+					err = errFunction
 				}
 				if err != nil {
 					if errors.Is(err, errDelivery) {
@@ -410,7 +427,7 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 			return fail(502, "bps_unsupported_event", "BPS returned an unsupported event")
 		}
 		// Cursor and resume fields are internal to the upstream transport.
-		if len(relay.allowed) > 0 || bytes.Contains(payload, []byte("basispoints_")) {
+		if len(relay.allowed) > 0 || len(event.Response) != 0 || bytes.Contains(payload, []byte("basispoints_")) {
 			var fields map[string]json.RawMessage
 			_ = json.Unmarshal(payload, &fields)
 			delete(fields, "basispoints_replay_cursor")
@@ -418,7 +435,12 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 			if len(relay.allowed) > 0 {
 				fields["sequence_number"] = strconv.AppendInt(nil, int64(sequence), 10)
 				sequence++
-				if event.Type == "response.completed" {
+			}
+			if len(event.Response) != 0 {
+				var response map[string]json.RawMessage
+				if json.Unmarshal(event.Response, &response) == nil && response != nil {
+					response["parallel_tool_calls"] = json.RawMessage("false")
+					event.Response, _ = json.Marshal(response)
 					fields["response"] = event.Response
 				}
 			}
@@ -430,6 +452,20 @@ func (g *generation) read(emit func([]byte) error) ([]byte, *pluginabi.Error) {
 			return fail(502, "bps_stream_delivery", "BPS event could not be delivered")
 		}
 		if event.Type == "response.completed" {
+			if g.rememberOpaque != nil {
+				var terminal struct {
+					Output []json.RawMessage `json:"output"`
+				}
+				_ = json.Unmarshal(event.Response, &terminal)
+				for _, item := range terminal.Output {
+					var output struct {
+						Encrypted string `json:"encrypted_content"`
+					}
+					if json.Unmarshal(item, &output) == nil && output.Encrypted != "" {
+						g.rememberOpaque(sha256.Sum256([]byte(output.Encrypted)))
+					}
+				}
+			}
 			for _, payload := range buffered {
 				if deliver(payload) != nil {
 					return fail(502, "bps_stream_delivery", errDelivery.Error())
@@ -446,7 +482,7 @@ func textOutputItems(output []json.RawMessage) bool {
 			Type    string            `json:"type"`
 			Content []json.RawMessage `json:"content"`
 		}
-		if json.Unmarshal(raw, &item) != nil || (item.Type != "message" && item.Type != "reasoning") {
+		if json.Unmarshal(raw, &item) != nil || (item.Type != "message" && item.Type != "reasoning" && item.Type != "compaction") {
 			return false
 		}
 		for _, part := range item.Content {

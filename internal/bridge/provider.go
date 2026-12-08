@@ -1,11 +1,10 @@
 package bridge
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,8 +28,12 @@ func (p *Plugin) providerCall(method string, body []byte) []byte {
 	case pluginabi.MethodFrontendAuthAuthenticate:
 		return decodeCall(body, func(req pluginapi.FrontendAuthRequest) []byte {
 			if cfg.enabled && req.Method == http.MethodGet && req.Path == "/v1/responses" &&
-				websocketUpgrade(req.Headers) && cfg.matchesKey(req.Headers) {
-				if status := p.sockets.open(req.Headers.Get("Sec-WebSocket-Key"), cfg.keyHash, time.Now()); status != 0 {
+				websocketUpgrade(req.Headers) {
+				digest := cfg.headerKey(req.Headers)
+				if digest == "" {
+					return cfg.authenticate(req)
+				}
+				if status := p.sockets.open(req.Headers.Get("Sec-WebSocket-Key"), digest, time.Now()); status != 0 {
 					return success(pluginapi.FrontendAuthResponse{DenyStatusCode: status, DenyMessage: "BPS could not start a new WebSocket session"})
 				}
 			}
@@ -84,66 +87,74 @@ func decodeCall[T any](raw []byte, call func(T) []byte) []byte {
 }
 
 func (cfg *settings) authenticate(req pluginapi.FrontendAuthRequest) []byte {
-	if !cfg.matchesKey(req.Headers) {
+	digest := cfg.headerKey(req.Headers)
+	if digest == "" {
 		return success(pluginapi.FrontendAuthResponse{})
 	}
 	switch {
 	case !cfg.enabled:
 		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 503, DenyMessage: "BPS forwarding is disabled"})
 	case req.Method == http.MethodGet && req.Path == "/v1/models" && req.Headers.Get("Upgrade") == "":
-		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
+		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: principal(digest)})
 	case req.Method == http.MethodGet && req.Path == "/v1/responses" && websocketUpgrade(req.Headers):
-		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
+		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: principal(digest)})
 	case req.Method == http.MethodPost && req.Headers.Get("Upgrade") == "" &&
 		(req.Path == "/v1/responses" || req.Path == "/v1/chat/completions"):
-		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
+		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: principal(digest)})
 	default:
 		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 400, DenyMessage: "BPS key supports Responses, Chat Completions and GET /v1/models"})
 	}
 }
 
-func (cfg *settings) matchesKey(headers http.Header) bool {
+func (cfg *settings) headerKey(headers http.Header) string {
 	values := headers.Values("Authorization")
-	if cfg.keyHash == "" || len(values) != 1 {
-		return false
+	if len(values) != 1 || (len(cfg.scopes) == 0 && cfg.keyHash == "") {
+		return ""
 	}
 	scheme, token, ok := strings.Cut(strings.TrimSpace(values[0]), " ")
 	token = strings.TrimSpace(token)
-	if !ok || !strings.EqualFold(scheme, "Bearer") || len(token) < 32 ||
-		strings.ContainsAny(token, " ,\t\r\n") {
-		return false
+	if !ok || !strings.EqualFold(scheme, "Bearer") || !keyValue.MatchString(token) {
+		return ""
 	}
-	hash := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare([]byte(cfg.keyHash), []byte(hex.EncodeToString(hash[:]))) == 1
+	digest := keyDigest(token)
+	if subtle.ConstantTimeCompare([]byte(digest), []byte(cfg.keyHash)) == 1 || cfg.scopes[callerScope(digest)] == digest {
+		return digest
+	}
+	return ""
 }
 
-func (cfg *settings) principal() string { return provider + ":" + cfg.keyHash }
+func principal(digest string) string { return provider + ":" + digest }
 
-// Caller scope is the documented opaque identity passed to plugin RPCs. Compute
-// it from our own principal using the host's v1 namespace, never from the BPS token.
-func (cfg *settings) authenticated(metadata map[string]any) bool {
-	if cfg.keyHash == "" {
-		return false
-	}
+func callerScope(digest string) string {
+	return keyDigest("cli-proxy-api:caller-scope:v1\x00" + principal(digest))
+}
+
+func (cfg *settings) callerKey(metadata map[string]any) string {
 	scope, _ := metadata[pluginapi.CallerScopeMetadataKey].(string)
-	sum := sha256.Sum256([]byte("cli-proxy-api:caller-scope:v1\x00" + cfg.principal()))
-	return subtle.ConstantTimeCompare([]byte(scope), []byte(hex.EncodeToString(sum[:]))) == 1
+	if cfg.keyHash != "" && subtle.ConstantTimeCompare([]byte(scope), []byte(callerScope(cfg.keyHash))) == 1 {
+		return cfg.keyHash
+	}
+	return cfg.scopes[scope]
+}
+
+func (cfg *settings) authenticated(metadata map[string]any) bool {
+	return cfg.callerKey(metadata) != ""
 }
 
 func (cfg *settings) route(req pluginapi.ModelRouteRequest) []byte {
 	if !cfg.enabled || !cfg.authenticated(req.Metadata) || (req.SourceFormat != responses && req.SourceFormat != chat) ||
-		!cfg.hasModel(req.RequestedModel) {
+		!modelName.MatchString(req.RequestedModel) {
 		return success(pluginapi.ModelRouteResponse{})
 	}
 	return success(pluginapi.ModelRouteResponse{
 		Handled: true, TargetKind: pluginapi.ModelRouteTargetProvider, Target: provider,
-		TargetModel: providerPrefix + req.RequestedModel,
+		TargetModel: providerPrefix + cfg.upstreamModel(req.RequestedModel),
 	})
 }
 
 func (cfg *settings) beforeExecution(req pluginapi.RequestInterceptRequest) []byte {
 	selected := cfg.authenticated(req.Metadata)
-	if !selected && !cfg.matchesKey(req.Headers) {
+	if !selected && cfg.headerKey(req.Headers) == "" {
 		if strings.HasPrefix(req.Model, providerPrefix) {
 			return interceptError(403, "bps_key_required", "a dedicated BPS caller key is required")
 		}
@@ -156,9 +167,9 @@ func (cfg *settings) beforeExecution(req pluginapi.RequestInterceptRequest) []by
 		return interceptError(503, "bps_disabled", "BPS forwarding is disabled")
 	case req.SourceFormat != responses && req.SourceFormat != chat:
 		return interceptError(400, "bps_unsupported", "BPS supports Responses and Chat Completions generation only")
-	case !cfg.hasModel(req.RequestedModel):
+	case !modelName.MatchString(req.RequestedModel):
 		return interceptError(400, "bps_model_not_enabled", "the requested model is not enabled for BPS")
-	case req.Model != providerPrefix+req.RequestedModel:
+	case req.Model != providerPrefix+cfg.upstreamModel(req.RequestedModel):
 		// When the host declines a provider route with no eligible credentials,
 		// it may resolve the same name to Codex. Stop before any upstream call.
 		return interceptError(503, "bps_provider_unavailable", "BPS provider has no available route")
@@ -198,9 +209,9 @@ func (cfg *settings) modelsForAuth(req pluginapi.AuthModelRequest) []byte {
 	result := pluginapi.ModelResponse{Provider: provider, Models: []pluginapi.ModelInfo{}}
 	cred, valid := parseCredential(req.StorageJSON)
 	if req.AuthProvider == provider && valid && cred.matchesSettings(cfg) {
-		for _, model := range cfg.models {
+		for _, model := range cred.availableModels(cfg) {
 			result.Models = append(result.Models, pluginapi.ModelInfo{
-				ID: providerPrefix + model, DisplayName: model, OwnedBy: provider, Object: "model",
+				ID: providerPrefix + model.ID, DisplayName: firstIdentity(model.Name, model.ID), OwnedBy: provider, Object: "model",
 				SupportedInputModalities: []string{"text", "image"}, SupportedOutputModalities: []string{"text"},
 			})
 		}
@@ -217,17 +228,25 @@ func (cfg *settings) modelCatalog(req pluginapi.ResponseInterceptRequest) []byte
 	}
 	var catalog map[string]json.RawMessage
 	var data []json.RawMessage
-	if json.Unmarshal(req.Body, &catalog) != nil || json.Unmarshal(catalog["data"], &data) != nil || data == nil {
+	if json.Unmarshal(req.Body, &catalog) != nil {
+		return success(response)
+	}
+	field, idField := "data", "id"
+	if _, found := catalog["data"]; !found {
+		field, idField = "models", "slug"
+	}
+	if json.Unmarshal(catalog[field], &data) != nil || data == nil {
 		return success(response)
 	}
 	bps := cfg.authenticated(req.Metadata)
 	changed := bps
 	filtered := make([]json.RawMessage, 0, len(data))
+	seen := make(map[string]bool)
 	for _, item := range data {
 		var model map[string]json.RawMessage
 		var id string
 		_ = json.Unmarshal(item, &model)
-		_ = json.Unmarshal(model["id"], &id)
+		_ = json.Unmarshal(model[idField], &id)
 		name, internal := strings.CutPrefix(id, providerPrefix)
 		if !internal {
 			if !bps {
@@ -236,15 +255,36 @@ func (cfg *settings) modelCatalog(req pluginapi.ResponseInterceptRequest) []byte
 			continue
 		}
 		changed = true
-		if bps && cfg.hasModel(name) {
-			model["id"], _ = json.Marshal(name)
+		if !bps {
+			continue
+		}
+		for _, clientModel := range cfg.clientModels(name) {
+			if seen[clientModel] {
+				continue
+			}
+			seen[clientModel] = true
+			model[idField], _ = json.Marshal(clientModel)
 			updated, _ := json.Marshal(model)
 			filtered = append(filtered, updated)
 		}
 	}
 	if changed {
-		catalog["data"], _ = json.Marshal(filtered)
+		catalog[field], _ = json.Marshal(filtered)
 		response.Body, _ = json.Marshal(catalog)
 	}
 	return success(response)
+}
+
+func (cfg *settings) clientModels(upstream string) []string {
+	names := []string{}
+	if cfg.upstreamModel(upstream) == upstream {
+		names = append(names, upstream)
+	}
+	for alias, target := range cfg.modelAliases {
+		if alias != upstream && target == upstream {
+			names = append(names, alias)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
