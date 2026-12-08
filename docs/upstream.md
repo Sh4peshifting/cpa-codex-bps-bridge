@@ -20,17 +20,16 @@ CPA C ABI 版本为 1。SDK RPC schema 版本为 11，schema 6 起支持无 HTML
 - Codex-Manager 有独立的 BPS 绑定、代理和上游 ID 检查，也把转发标为实验功能。参考实现无法提供服务方对本插件的授权，亦不能把本地解析的 JWT 声明当作签名、受众或生成权限的验证。参见 [实验功能说明](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/docs/en/bps-forwarding.md) 和 [账号实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs)。
 - 设备码适合无桌面部署，但仍需服务方允许该客户端和部署场景。浏览器备选方案需注册适用的回调，并处理 OAuth state、PKCE 和工作区确认。两种方式都需要上游提供可验证的签发主体、受众、账号、用户、工作区及有效期。此阶段没有执行真实 BPS 登录、生成或刷新。
 
-## BPS 默认预设验收
+## BPS 默认预设
 
-| 项目 | 固定版本源码提供的信息 | 发布前仍需确认 |
+| 项目 | 固定版本源码提供的信息 | 插件使用方式 |
 | --- | --- | --- |
-| OAuth Client ID | Codex-Manager 引用一个 BPS 客户端 ID | 服务方批准本插件使用的 ID 及对应权限 |
-| 设备码、轮询和浏览器确认 | `/api/accounts/deviceauth/usercode`、`/api/accounts/deviceauth/token`、`/api/accounts/deviceauth/authorize`。确认页使用 Client ID 查询参数 | 与获准客户端配套的实际端点 |
-| PKCE 回调和 Token 交换 | `/basispoints/deviceauth/callback` 和 `/oauth/token?unified=true`。轮询返回授权码、verifier、S256 challenge | 获准的回调和 Token 交换地址 |
-| JWT | 参考实现读取 `client_id`、账号、用户和 `exp` | 可作为本插件信任配置的 Issuer、Audience、JWKS，以及账号代表工作区时的签发方声明约定 |
-| BPS WSS | Codex-Manager 明确配置 `wss://bps.openai.com/basispoints/api/responses`，两项目验证相同传输路径 | 确认客户端及获准模型的真实生成权限 |
-| 真实验收 | 本地 fixture 可验证协议和签名失败路径 | 获准的测试账号由用户亲自确认设备码，随后验证批准的 WSS 地址和模型能返回完整 SSE |
+| OAuth Client ID | 两个项目引用同一 Excel 应用客户端 ID | 内置预设使用该 ID，保存凭据前比对返回的 `client_id` |
+| 设备码、轮询和浏览器确认 | `/api/accounts/deviceauth/usercode`、`/api/accounts/deviceauth/token`、`/api/accounts/deviceauth/authorize` | 使用源码中的 HTTPS 地址与 Client ID 查询参数 |
+| PKCE 回调和 Token 交换 | `/basispoints/deviceauth/callback` 和 `/oauth/token?unified=true`。轮询返回授权码、verifier、S256 challenge | 校验 PKCE 后，仅从内置的 HTTPS 端点交换 Token |
+| JWT 声明 | 参考实现读取 `client_id`、账号、用户和 `exp` | 默认模式采用相同的身份比对及过期计算，信任直接从内置端点完成的交换 |
+| BPS WSS | Codex-Manager 定义 `wss://bps.openai.com/basispoints/api/responses` | 内置到预设并随凭据绑定 |
 
-插件内的 `codex-manager-bps` 参考配置预填两项目共用的 Excel Client ID，以及设备码申请、轮询、确认页、回调和 Token 交换地址。修改 Client ID 时，预设确认页上的 `client_id` 随之更新。WSS 采用 Codex-Manager 的 `WS_URL`。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs) · [Codex-Manager BPS 执行器](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/gateway/upstream/executor/bps.rs) · [bps-local-public 设备码实现](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/internal/auth/device.go)
+`codex-manager-bps` 是新安装的默认预设。真实上游的客户端授权与账号生成权限仍以服务方响应为准。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs) · [Codex-Manager BPS 执行器](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/gateway/upstream/executor/bps.rs) · [bps-local-public 设备码实现](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/internal/auth/device.go)
 
-参考项目的 JWT 读取逻辑提供 `client_id`、账号、用户和 `exp` 的比对方式。插件的签名路径仍要求配置 Issuer、Audience 和 JWKS。`gpt-6.2-astra`、`gpt-6.2-sol` 作为模型输入提示，管理员选定的模型才写入白名单。 [Codex-Manager 凭据读取](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs#L518) · [bps-local-public 模型兼容说明](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/docs/USAGE.md)
+自定义签名路径使用 Issuer、Audience 和 JWKS。`gpt-6.2-astra`、`gpt-6.2-sol` 作为模型输入提示，管理员选定的模型才写入白名单。 [Codex-Manager 凭据读取](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs#L518) · [bps-local-public 模型兼容说明](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/docs/USAGE.md)

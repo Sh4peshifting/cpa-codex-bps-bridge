@@ -53,7 +53,7 @@ def send_frame(writer, value):
 
 
 @contextlib.contextmanager
-def mock_bps(directory, *, signed=False):
+def mock_bps(directory, *, signed=False, reference=False):
     directory = Path(directory)
     tls_cert = directory / "bps-test.crt"
     tls_key = directory / "bps-test.key"
@@ -79,8 +79,9 @@ def mock_bps(directory, *, signed=False):
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     grant = secrets.token_urlsafe(24)
-    accepted_tokens = {token} if not signed else set()
-    failures = iter(("signature", "audience", "expired", "account"))
+    browser_oauth = signed or reference
+    accepted_tokens = set() if browser_oauth else {token}
+    failures = iter(("signature", "audience", "expired", "account") if signed else ())
     if signed:
         other_key = directory / "untrusted-test.key"
         subprocess.run(["openssl", "genrsa", "-out", str(other_key), "2048"],
@@ -89,7 +90,7 @@ def mock_bps(directory, *, signed=False):
         modulus = base64url(bytes.fromhex(raw_modulus.decode().strip().split("=")[1]))
 
     def access_token(issuer):
-        if not signed:
+        if not browser_oauth:
             return token
         fault = next(failures, "")
         auth = {"chatgpt_account_id": IDENTITY["account_id"], "chatgpt_user_id": IDENTITY["user_id"],
@@ -99,9 +100,9 @@ def mock_bps(directory, *, signed=False):
                   "exp": int(time.time()) + (-60 if fault == "expired" else 180), "https://api.openai.com/auth": auth}
         header = {"alg": "RS256", "kid": "test-signing-key"}
         data = ".".join(base64url(json.dumps(part).encode()) for part in (header, claims))
-        signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign",
-                                             str(other_key if fault == "signature" else tls_key)], input=data.encode())
-        jwt = f"{data}.{base64url(signature)}"
+        signature = base64url(subprocess.check_output(["openssl", "dgst", "-sha256", "-sign",
+                    str(other_key if fault == "signature" else tls_key)], input=data.encode())) if signed else "fixture"
+        jwt = f"{data}.{signature}"
         if not fault:
             accepted_tokens.add(jwt)
         return jwt
@@ -114,7 +115,7 @@ def mock_bps(directory, *, signed=False):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
-            if signed and self.path == "/verify":
+            if browser_oauth and self.path == "/verify":
                 assert parse_qs(body) == {"code": ["TEST-CODE"]}
                 approved.set()
                 self.send_html("<p>Test account authorized</p>")
@@ -126,11 +127,11 @@ def mock_bps(directory, *, signed=False):
                     assert fields == {"client_id": CLIENT_ID}
                     approved.clear()
                     obj = {"device_auth_id": device_code, "user_code": "TEST-CODE", "interval": "1"}
-                    if signed:
+                    if browser_oauth:
                         obj["usercode"] = obj.pop("user_code")
                 else:
                     assert fields == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
-                    if signed and not approved.is_set():
+                    if browser_oauth and not approved.is_set():
                         self.send_json({"error": {"error_code": "deviceauth_authorization_pending"}}, 403)
                         return
                     if signed and not rate_limited.is_set():
@@ -176,7 +177,7 @@ def mock_bps(directory, *, signed=False):
             self.wfile.write(data)
 
         def do_GET(self):
-            if signed and self.path == "/verify":
+            if browser_oauth and self.path == "/verify":
                 self.send_html('<form method="post"><label>Device code <input name="code"></label>'
                                '<button>Authorize test account</button></form>')
                 return

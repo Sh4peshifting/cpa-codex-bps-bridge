@@ -4,7 +4,7 @@
 
 1. 使用支持动态插件的 CLIProxyAPI v8.1.15。管理 API 的 `X-CPA-SUPPORT-PLUGIN` 应为 `1`。
 2. 使用支持该插件的商店源安装。手动安装时，将源码构建的库或经 `checksums.txt` 核验的 ZIP 中的库放入宿主插件目录。Linux 用 `.so`，Windows 用 `.dll`，macOS 用 `.dylib`。Docker 需要让 CPA 持续读取配置、认证和库的挂载卷。
-3. 打开同源管理面板的 **CPA Codex BPS Bridge** 页面，从账号列表开始授权。如果没有可用默认预设，先在高级设置保存服务方批准的 OAuth 参数。授权完成后，配置专用 Key、模型和获准的转发地址，保存并启用账号，然后测试 SSE。页面通过 CPA 的配置 `PATCH` 保存插件字段并确认热加载。 [可选的文件配置](../config.example.yaml)
+3. 打开同源管理面板的 **CPA Codex BPS Bridge** 页面，从账号列表开始授权。授权完成后，生成专用 Key、选择模型、保存并启用账号，然后测试 SSE。页面通过 CPA 的配置 `PATCH` 保存模型、Key 摘要及开关并确认热加载。 [可选的文件配置](../config.example.yaml)
 4. 卸载前解绑相应 BPS 账号，或在 CPA 停止后清除本插件生成的 `cpa-bps-*.json`。关闭和移除插件库及配置块。宿主的原生 Codex 认证文件可继续用作原生凭据。
 
 ## 专用 CPA 调用 Key
@@ -26,11 +26,11 @@ curl --no-buffer "$CPA_BASE/v1/responses" \
 
 ## OAuth 与传输
 
-- 在高级设置选择 `codex-manager-bps` 可预填参考源码中的 Client ID、OAuth 和 WSS 地址。为当前集成确认客户端授权并补齐 Issuer、Audience 和 JWKS。`bps-device` 和 `standard-device` 可用于配置自己的端点。 [配置来源](upstream.md)
+- 新安装使用 `codex-manager-bps`。这种模式的信任来源是内置的 HTTPS Token 交换端点。插件在完成设备码和 PKCE 后比对返回的 `client_id`、账号、可用的用户身份及 `exp`，用 `expires_in` 缩短有效期。不另行执行 JWT 验签，也不使用 Issuer、Audience 或 JWKS 配置。使用自定义 OAuth 或 WSS 端点时，在高级设置选择签名 JWT 或 Introspection。 [配置来源](upstream.md)
 - JWT 验证使用配置指定的 HTTPS JWKS 中匹配 `kid` 的 RSA 公钥校验 RS256 签名，然后核对 `iss`、`aud`、`exp`、可选 `nbf`、`sub` 和 `client_id` / `azp`。账号、用户、工作区可来自顶层 `account_id`、`user_id`、`workspace_id` 或 `https://api.openai.com/auth` 下的 `chatgpt_account_id`、`chatgpt_user_id`、`workspace_id`。同一身份的两种声明若冲突会拒绝。
 - Introspection 保留已有配置和不透明 Token 支持。端点应返回 `active`、`client_id`、`aud`、`sub`、`exp` 及顶层三个身份字段。配置了预期 Issuer 时，返回的 `iss` 也须一致。验证成功的账号进入「已授权，未启用」。
 - 只有签发方明确约定账号 ID 即工作区 ID 时，才使用 `bps-jwt-workspace-claim: account`。插件在验签后按此约定映射，并继续比对所选 Codex 文件的账号、用户和工作区。显式冲突的工作区声明会拒绝。
-- `bps-websocket-url` 使用经过批准的 WSS 地址。可在授权完成后填入，首次启用会将地址绑定到独立凭据。更换已经绑定的地址需要重新授权。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。
+- 默认预设自带 WSS 地址。自定义模式可在授权完成后填写获准的 WSS 地址，首次启用会将地址绑定到独立凭据。更换已经绑定的地址需要重新授权。握手使用独立 Bearer Token、选中账号和本插件真实 User-Agent。
 - OAuth 和 WSS 优先使用绑定 Codex 文件中显式的 `proxy_url`。没有该字段时使用可选的 `bps-proxy-url`，两者都没有时遵循进程代理环境。可通过 `bps-ca-file` 提供批准的 PEM CA，用于私有证书链。全部请求仍校验证书和服务主机。
 - 本插件通过 CPA 的 `host.auth.save` 保存独立 BPS 记录。CPA 以 `0600` 请求创建新文件。v8.1.15 的回调采用直接文件写入，部署应备份并保持宿主目录访问受限。浏览器 API 返回账号状态、到期时间和一次性授权提示。BPS 没有开启自动刷新，到期后重新授权。
 - 删除原文件后，执行器立即拒绝已有绑定。下一次管理列表读取会尝试把孤立 BPS 记录替换为停用的空凭据，保留宿主可识别的停用记录。管理接口也可以主动解绑。

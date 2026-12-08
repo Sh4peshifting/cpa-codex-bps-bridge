@@ -4,14 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"slices"
 	"testing"
 )
 
-func TestCodexManagerReferencePreset(t *testing.T) {
+func TestBundledCodexManagerPreset(t *testing.T) {
 	fresh, err := parseSettings(nil)
-	if err != nil || fresh.oauthReady() || fresh.preset != "" {
-		t.Fatalf("reference preset was applied to a clean installation: %v", err)
+	if err != nil || !fresh.oauthReady() || fresh.configured() || fresh.enabled || fresh.preset != codexManagerPreset ||
+		fresh.verifyMode != codexManagerMode || fresh.issuer != "" || fresh.audience != "" || fresh.jwks != "" {
+		t.Fatalf("clean installation cannot start bundled authorization: %v", err)
 	}
 	preset, found := findPreset("codex-manager-bps")
 	if !found || preset.Authorized || len(preset.ModelCandidates) != 2 {
@@ -19,12 +19,18 @@ func TestCodexManagerReferencePreset(t *testing.T) {
 	}
 	p := New("test", nil)
 	p.settings.Store(&fresh)
-	partial := p.validateSetup([]byte(`{"bps-preset":"codex-manager-bps"}`))
-	missing := decode[struct{ Missing []string }](t, partial.Body).Missing
-	if partial.StatusCode != 200 || !slices.Equal(missing, []string{"bps-audience", "bps-oauth-issuer", "bps-jwks-url"}) {
-		t.Fatalf("reference preset has unexpected missing fields: %v", missing)
+	changed := p.validateSetup([]byte(`{"bps-token-url":"https://other.invalid/token"}`))
+	if changed.StatusCode != 400 {
+		t.Fatal("default verification was accepted with a different token supplier")
 	}
-	complete := p.validateSetup([]byte(`{"bps-preset":"codex-manager-bps","bps-client-id":"approved-test-client",` +
+	key := decode[struct{ Digest string }](t, generateSetupKey().Body)
+	forward := p.validateSetup(encode(t, map[string]any{"bps-key-sha256": key.Digest, "bps-models": []string{"fixture"}, "bps-enabled": true}))
+	forwardPatch := decode[struct{ Patch map[string]any }](t, forward.Body).Patch
+	forwardCfg, err := parseSettings(encode(t, forwardPatch))
+	if forward.StatusCode != 200 || err != nil || !forwardCfg.enabled || len(forwardPatch) != 3 {
+		t.Fatalf("forwarding update should only write the enabled switch, model list and key hash: %v", err)
+	}
+	complete := p.validateSetup([]byte(`{"bps-preset":"codex-manager-bps","bps-verification-mode":"jwt","bps-client-id":"approved-test-client",` +
 		`"bps-audience":"test-audience","bps-oauth-issuer":"https://issuer.invalid","bps-jwks-url":"https://issuer.invalid/jwks"}`))
 	patch := decode[struct{ Patch json.RawMessage }](t, complete.Body).Patch
 	cfg, err := parseSettings(patch)
@@ -34,11 +40,16 @@ func TestCodexManagerReferencePreset(t *testing.T) {
 		cfg.verifyURL != "https://auth.openai.com/api/accounts/deviceauth/authorize?client_id=approved-test-client" {
 		t.Fatalf("preset was not resolved with the caller's overrides: %v", err)
 	}
+	legacy, err := parseSettings([]byte(`{"bps-preset":"codex-manager-bps","bps-audience":"legacy-audience",` +
+		`"bps-oauth-issuer":"https://issuer.invalid","bps-jwks-url":"https://issuer.invalid/jwks"}`))
+	if err != nil || legacy.verifyMode != "jwt" || !legacy.oauthReady() {
+		t.Fatalf("explicit legacy signing configuration was not preserved: %v", err)
+	}
 }
 
 func TestSetupPresetAndConfigRevision(t *testing.T) {
 	p := New("test", nil)
-	defaultConfig, err := parseSettings(nil)
+	defaultConfig, err := parseSettings([]byte(`{"bps-preset":""}`))
 	if err != nil {
 		t.Fatal(err)
 	}

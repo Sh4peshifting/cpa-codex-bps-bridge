@@ -151,7 +151,7 @@ func (p *Plugin) beginGeneration(req executorRequest) (*generation, *pluginabi.E
 	if !ok || cred.Disabled || !cred.matchesSettings(cfg) || !cred.Expires.After(time.Now()) {
 		return failure(401, "bps_reauthorization_required", "BPS authorization has expired or is unavailable")
 	}
-	id, proxy, err := p.codexIdentity(cred.BoundIndex)
+	id, proxy, err := p.codexIdentity(cred.BoundIndex, cfg.verifyMode)
 	if err != nil || id != cred.Identity {
 		return failure(403, "bps_binding_invalid", "the linked Codex account identity is unavailable or changed")
 	}

@@ -77,6 +77,13 @@ func parseSettings(raw []byte) (settings, error) {
 		if !found {
 			return cfg, errors.New("bps-preset is unknown")
 		}
+		// Earlier releases of this preset inherited JWT mode. Preserve it for
+		// installations that already configured JWKS without spelling out a mode.
+		if jwks, configured := fields["bps-jwks-url"]; cfg.preset == codexManagerPreset && configured && strings.TrimSpace(jwks.Value) != "" {
+			if _, explicit := fields["bps-verification-mode"]; !explicit {
+				fields["bps-verification-mode"] = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "jwt"}
+			}
+		}
 		for key, value := range preset.Fields {
 			if _, exists := fields[key]; !exists {
 				var defaultValue yaml.Node
@@ -170,8 +177,15 @@ func parseSettings(raw []byte) (settings, error) {
 	if cfg.verifyMode == "" {
 		cfg.verifyMode = "introspection"
 	}
-	if cfg.verifyMode != "introspection" && cfg.verifyMode != "jwt" {
-		return cfg, errors.New("bps-verification-mode must be jwt or introspection")
+	switch cfg.verifyMode {
+	case "introspection", "jwt":
+	case codexManagerMode:
+		if !preset.matchesCodexManager(cfg) {
+			return cfg, errors.New("Codex-Manager identity checks require the bundled OAuth client and endpoints")
+		}
+		cfg.issuer, cfg.audience, cfg.jwks, cfg.introspect, cfg.workspaceClaim = "", "", "", "", ""
+	default:
+		return cfg, errors.New("bps-verification-mode must be codex-manager, jwt or introspection")
 	}
 	if cfg.workspaceClaim != "" && (cfg.workspaceClaim != "account" || cfg.verifyMode != "jwt") {
 		return cfg, errors.New("bps-jwt-workspace-claim supports account only in jwt mode")

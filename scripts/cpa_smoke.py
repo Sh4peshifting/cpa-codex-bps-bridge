@@ -106,7 +106,7 @@ def mock_codex():
 
 
 @contextlib.contextmanager
-def running_cpa(binary, plugins, panel=None, *, setup_ca=None, version=""):
+def running_cpa(binary, plugins, panel=None, *, setup_ca=None, version="", use_bundled_oauth=False):
     with tempfile.TemporaryDirectory(prefix="cpa-bps-host-") as temp, mock_codex() as upstream:
         upstream_url, upstream_key, handled = upstream
         root = Path(temp)
@@ -153,6 +153,9 @@ plugins:
       enabled: true
       page-size: 1
 """, encoding="utf-8")
+        if not use_bundled_oauth:
+            with config.open("a", encoding="utf-8") as file:
+                file.write('      bps-preset: ""\n')
         if setup_ca:
             with config.open("a", encoding="utf-8") as file:
                 file.write(f"""      store:
@@ -432,6 +435,16 @@ def main():
                            env=env, check=True)
         verify_plugin(base, key, app_key, auths, handled, args.version)
     if args.mock_bps:
+        with running_cpa(args.cpa, args.plugins, use_bundled_oauth=True) as (base, key, _, _, _):
+            def bundled_ready():
+                status, setup, _ = request(base, MANAGEMENT + "/setup", key=key)
+                assert status == 200 and setup["default_preset"] == "codex-manager-bps", (status, setup)
+                assert not setup["missing"] and not setup["key_configured"] and not setup["fields"]["bps-models"]
+                assert setup["fields"]["bps-verification-mode"] == "codex-manager" and not setup["fields"]["bps-enabled"]
+                status, page, _ = request(base, MANAGEMENT + "/accounts", key=key)
+                assert status == 200 and page["bps_oauth_ready"] and not page["bps_configured"]
+                assert page["accounts"][0]["auth_index"]
+            eventually(bundled_ready)
         with tempfile.TemporaryDirectory() as temp, mock_bps(temp) as (origin, frames, mismatch, tls_cert, canceled):
             with running_cpa(args.cpa, args.plugins) as (base, key, app_key, auths, _):
                 verify_bps_oauth(base, key, app_key, origin, frames, mismatch, tls_cert, canceled, auths)

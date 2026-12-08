@@ -3,7 +3,7 @@ import {managementGet, managementPatch, managementPost} from './session.js';
 const byID = (id) => document.getElementById(id);
 const fieldSpecs = [
   ['bps-device-flow', '设备码协议', {rfc8628: 'RFC 8628', 'bps-pkce': 'BPS 设备码 / PKCE'}],
-  ['bps-verification-mode', 'Token 验证方式', {introspection: 'Introspection', jwt: '签名 JWT / JWKS'}],
+  ['bps-verification-mode', 'Token 验证方式', {introspection: 'Introspection', jwt: '签名 JWT / JWKS', 'codex-manager': 'Codex-Manager 身份比对'}],
   ['bps-client-id', 'OAuth Client ID'], ['bps-audience', '预期 Audience'],
   ['bps-device-url', '设备码地址'], ['bps-device-poll-url', '设备码轮询地址'],
   ['bps-device-verification-url', '授权验证页'], ['bps-oauth-redirect-url', 'OAuth 回调地址'],
@@ -14,7 +14,7 @@ const fieldSpecs = [
 ];
 const labels = new Map([...fieldSpecs, ['bps-models', '允许的模型'], ['bps-key-sha256', '专用 CPA Key']]);
 const pkceFields = ['bps-device-poll-url', 'bps-device-verification-url', 'bps-oauth-redirect-url'];
-const baseRequired = ['bps-client-id', 'bps-audience', 'bps-device-url', 'bps-token-url'];
+const baseRequired = ['bps-client-id', 'bps-device-url', 'bps-token-url'];
 
 function option(value, text = value) {
   return new Option(text, value);
@@ -80,14 +80,23 @@ export function firstSetup(onSaved, onManagementError) {
   }
 
   function checkFields() {
+    const mode = inputs.get('bps-verification-mode');
+    const bundled = presetControl.value === 'codex-manager-bps';
+    mode.querySelector('[value="codex-manager"]').disabled = !bundled;
+    if (!bundled && mode.value === 'codex-manager') mode.value = 'jwt';
     const pkce = inputs.get('bps-device-flow').value === 'bps-pkce';
-    const jwt = inputs.get('bps-verification-mode').value === 'jwt';
+    const jwt = mode.value === 'jwt';
+    const reference = mode.value === 'codex-manager';
     for (const id of pkceFields) inputs.get(id).parentElement.hidden = !pkce;
     inputs.get('bps-jwks-url').parentElement.hidden = !jwt;
     inputs.get('bps-jwt-workspace-claim').parentElement.hidden = !jwt;
-    inputs.get('bps-introspection-url').parentElement.hidden = jwt;
-    const required = [...baseRequired, ...(pkce ? pkceFields : []),
-      ...(jwt ? ['bps-oauth-issuer', 'bps-jwks-url'] : ['bps-introspection-url'])];
+    inputs.get('bps-introspection-url').parentElement.hidden = mode.value !== 'introspection';
+    inputs.get('bps-audience').parentElement.hidden = reference;
+    inputs.get('bps-oauth-issuer').parentElement.hidden = reference;
+    inputs.get('bps-device-flow').disabled = reference;
+    for (const name of [...baseRequired, ...pkceFields, 'bps-websocket-url']) inputs.get(name).readOnly = reference;
+    const required = [...baseRequired, ...(pkce ? pkceFields : []), ...(reference ? [] : ['bps-audience']),
+      ...(jwt ? ['bps-oauth-issuer', 'bps-jwks-url'] : mode.value === 'introspection' ? ['bps-introspection-url'] : [])];
     describeMissing(required.filter((id) => !inputs.get(id).value.trim()));
   }
 
@@ -225,7 +234,7 @@ export function firstSetup(onSaved, onManagementError) {
         feedback(resultID, `还需填写 ${validation.missing.map((name) => labels.get(name) ?? name).join('、')}`, true);
         return;
       }
-      if (!validation.patch || !validation.revision) throw new Error('unexpected_response');
+      if (!validation.patch || !validation.fields || !validation.revision) throw new Error('unexpected_response');
       await managementPatch('config', state.key, validation.patch, signal);
       feedback(resultID, '配置已保存，正在确认 CPA 热加载…');
       if (!await waitForReload(state.key, validation.revision, signal)) {
@@ -235,7 +244,7 @@ export function firstSetup(onSaved, onManagementError) {
         return;
       }
       if (session !== state) return;
-      activeFields = validation.patch;
+      activeFields = validation.fields;
       activeOAuth = true;
       if (draft['bps-key-sha256']) savedKey = generatedIsActive = true;
       updateKeyState();
@@ -250,7 +259,7 @@ export function firstSetup(onSaved, onManagementError) {
           return;
         }
         if (session !== state) return;
-        updateTestModels(validation.patch['bps-models']);
+        updateTestModels(activeFields['bps-models']);
         feedback(resultID, '配置已生效，账号已启用。');
       } else {
         byID('forward-endpoint').hidden = Boolean(activeFields['bps-websocket-url']);
@@ -280,6 +289,9 @@ export function firstSetup(onSaved, onManagementError) {
       draft['bps-oauth-redirect-url'] = '';
     }
     if (draft['bps-verification-mode'] !== 'jwt') draft['bps-jwt-workspace-claim'] = '';
+    if (draft['bps-verification-mode'] === 'codex-manager') {
+      for (const key of ['bps-audience', 'bps-oauth-issuer', 'bps-jwks-url', 'bps-introspection-url']) draft[key] = '';
+    }
     void saveConfig(draft, 'setup-result');
   });
 

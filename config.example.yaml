@@ -9,8 +9,9 @@ plugins:
       page-size: 20
       bps-enabled: false
       bps-timeout-seconds: 120
-      # Configure these using the service-approved BPS integration.
-      # bps-preset: "bps-device" # optional protocol preset, with explicit overrides below
+      # The bundled codex-manager-bps preset is automatic on a clean setup.
+      # For a custom OAuth integration, use a protocol preset or an empty preset ID.
+      # bps-preset: "bps-device"
       # bps-device-flow: "bps-pkce" # or "rfc8628"
       # bps-key-sha256: "<64 hexadecimal characters>"
       # bps-models: ["<original Codex model ID approved for BPS>"]

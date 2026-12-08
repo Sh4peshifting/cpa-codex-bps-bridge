@@ -194,14 +194,15 @@ test('first-run setup in installed CPA validates JWT and streams through the rea
 
   await login(page);
   await expect(page.locator('#setup')).toHaveJSProperty('open', false);
-  await expect(page.locator('#oauth-hint')).toContainText('没有经验证的默认 OAuth 预设');
+  await expect(page.locator('#oauth-hint')).toContainText('OAuth 配置尚未就绪');
   await expect(page.locator('#generate-key')).toBeHidden();
   await page.locator('#setup summary').click();
   await page.getByLabel('OAuth 预设').selectOption('codex-manager-bps');
   await expect(page.getByLabel('OAuth Client ID')).toHaveValue('app_fnr0pYvVwwFDocDumLG3H2Bp');
   await expect(page.getByLabel('Token 交换地址')).toHaveValue('https://auth.openai.com/oauth/token?unified=true');
   await expect(page.getByLabel('BPS WebSocket 地址', {exact: true})).toHaveValue('wss://bps.openai.com/basispoints/api/responses');
-  await expect(page.locator('#setup-missing')).toContainText('签名公钥地址');
+  await expect(page.getByLabel('签名公钥地址（JWKS）')).toBeHidden();
+  await expect(page.getByLabel('预期 Audience')).toBeHidden();
   await page.getByLabel('OAuth 预设').selectOption('bps-device');
   await expect(page.locator('#setup-missing')).toContainText('签名公钥地址');
   for (const [name, value] of Object.entries({

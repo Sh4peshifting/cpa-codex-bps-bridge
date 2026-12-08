@@ -164,8 +164,14 @@ func audienceMatches(raw json.RawMessage, expected string) bool {
 }
 
 func verifyToken(ctx context.Context, client *http.Client, cfg *settings, token tokenReply, expected accountIdentity, now time.Time) (time.Time, error) {
-	if !strings.EqualFold(token.Type, "Bearer") || token.Token == "" || len(token.Token) > 32<<10 || token.ExpiresIn < 0 ||
-		token.ExpiresIn > 365*24*60*60 || strings.ContainsAny(token.Token, " \t\r\n") {
+	if !strings.EqualFold(token.Type, "Bearer") || token.Token == "" || len(token.Token) > 32<<10 ||
+		strings.ContainsAny(token.Token, " \t\r\n") {
+		return time.Time{}, errTokenProof
+	}
+	if cfg.verifyMode == codexManagerMode {
+		return verifyCodexManagerToken(token, cfg.clientID, expected, now)
+	}
+	if token.ExpiresIn < 0 || token.ExpiresIn > 365*24*60*60 {
 		return time.Time{}, errTokenProof
 	}
 	var expiry time.Time
@@ -244,7 +250,7 @@ func (p *Plugin) binding(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 			if !cfg.configured() {
 				return managementError(409, "bps_forwarding_not_configured")
 			}
-			id, proxy, err := p.codexIdentity(input.AuthIndex)
+			id, proxy, err := p.codexIdentity(input.AuthIndex, cfg.verifyMode)
 			if err != nil || id != cred.Identity || !cred.matchesOAuth(cfg) || !cred.Expires.After(time.Now()) {
 				return managementError(409, "bps_reauthorization_required")
 			}
@@ -269,7 +275,7 @@ func (p *Plugin) startDeviceLogin(cfg *settings, index string) pluginapi.Managem
 	if !cfg.oauthReady() {
 		return managementError(409, "bps_oauth_not_configured")
 	}
-	identity, proxy, err := p.codexIdentity(index)
+	identity, proxy, err := p.codexIdentity(index, cfg.verifyMode)
 	if err != nil {
 		return managementError(409, "codex_identity_unavailable")
 	}
@@ -366,7 +372,7 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 		return pollPending(state, now)
 	}
 	state.nextPoll = now.Add(state.interval)
-	expected, proxy, err := p.codexIdentity(index)
+	expected, proxy, err := p.codexIdentity(index, cfg.verifyMode)
 	if err != nil || expected != state.identity {
 		delete(p.logins, handle)
 		return managementError(409, "codex_identity_changed")
@@ -411,7 +417,7 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 		}
 		return managementError(403, err.Error())
 	}
-	current, currentProxy, err := p.codexIdentity(index)
+	current, currentProxy, err := p.codexIdentity(index, cfg.verifyMode)
 	if err != nil || current != expected {
 		return managementError(409, "codex_identity_changed")
 	}
@@ -425,6 +431,9 @@ func (p *Plugin) pollDeviceLogin(cfg *settings, index, handle string) pluginapi.
 		ClientID: cfg.clientID, Audience: cfg.audience, Introspection: cfg.introspect, Issuer: cfg.issuer,
 		JWKS: cfg.jwks, VerifyMode: cfg.verifyMode, WorkspaceClaim: cfg.workspaceClaim, Endpoint: state.cfg.websocket,
 		Expires: expiry, ProxyURL: currentProxy, Disabled: true}
+	if cfg.verifyMode == codexManagerMode {
+		cred.TokenEndpoint = cfg.tokenEndpoint
+	}
 	if p.writeCredential(cred) != nil {
 		return managementError(503, "bps_credential_save_failed")
 	}
