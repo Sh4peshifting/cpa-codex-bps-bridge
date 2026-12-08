@@ -1,5 +1,23 @@
 [
   {
+    "id": "codex-manager-bps",
+    "label": "Codex-Manager / BPS 参考配置",
+    "note": "端点和 Client ID 已按参考源码预填。使用前请核对客户端授权，并补齐 JWT 验证参数。",
+    "authorized": false,
+    "model_candidates": ["gpt-6.2-astra", "gpt-6.2-sol"],
+    "fields": {
+      "bps-device-flow": "bps-pkce",
+      "bps-verification-mode": "jwt",
+      "bps-client-id": "app_fnr0pYvVwwFDocDumLG3H2Bp",
+      "bps-device-url": "https://auth.openai.com/api/accounts/deviceauth/usercode",
+      "bps-device-poll-url": "https://auth.openai.com/api/accounts/deviceauth/token",
+      "bps-device-verification-url": "https://auth.openai.com/api/accounts/deviceauth/authorize?client_id=app_fnr0pYvVwwFDocDumLG3H2Bp",
+      "bps-oauth-redirect-url": "https://auth.openai.com/basispoints/deviceauth/callback",
+      "bps-token-url": "https://auth.openai.com/oauth/token?unified=true",
+      "bps-websocket-url": "wss://bps.openai.com/basispoints/api/responses"
+    }
+  },
+  {
     "id": "bps-device",
     "label": "BPS 设备码 / PKCE（需要服务方参数）",
     "authorized": false,

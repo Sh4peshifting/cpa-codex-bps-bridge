@@ -26,7 +26,7 @@ curl --no-buffer "$CPA_BASE/v1/responses" \
 
 ## OAuth 与传输
 
-- 内置 `bps-device` 和 `standard-device` 是协议模板。默认 BPS 预设只有在客户端获准、设备码及 PKCE 端点配置完整、Issuer / Audience / JWKS 可信、真实流程验证通过后才随发布包启用。自定义集成保留在高级设置。 [参数来源与缺项](upstream.md)
+- 在高级设置选择 `codex-manager-bps` 可预填参考源码中的 Client ID、OAuth 和 WSS 地址。为当前集成确认客户端授权并补齐 Issuer、Audience 和 JWKS。`bps-device` 和 `standard-device` 可用于配置自己的端点。 [配置来源](upstream.md)
 - JWT 验证使用配置指定的 HTTPS JWKS 中匹配 `kid` 的 RSA 公钥校验 RS256 签名，然后核对 `iss`、`aud`、`exp`、可选 `nbf`、`sub` 和 `client_id` / `azp`。账号、用户、工作区可来自顶层 `account_id`、`user_id`、`workspace_id` 或 `https://api.openai.com/auth` 下的 `chatgpt_account_id`、`chatgpt_user_id`、`workspace_id`。同一身份的两种声明若冲突会拒绝。
 - Introspection 保留已有配置和不透明 Token 支持。端点应返回 `active`、`client_id`、`aud`、`sub`、`exp` 及顶层三个身份字段。配置了预期 Issuer 时，返回的 `iss` 也须一致。验证成功的账号进入「已授权，未启用」。
 - 只有签发方明确约定账号 ID 即工作区 ID 时，才使用 `bps-jwt-workspace-claim: account`。插件在验签后按此约定映射，并继续比对所选 Codex 文件的账号、用户和工作区。显式冲突的工作区声明会拒绝。

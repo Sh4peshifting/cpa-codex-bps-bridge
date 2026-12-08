@@ -28,7 +28,9 @@ CPA C ABI 版本为 1。SDK RPC schema 版本为 11，schema 6 起支持无 HTML
 | 设备码、轮询和浏览器确认 | `/api/accounts/deviceauth/usercode`、`/api/accounts/deviceauth/token`、`/api/accounts/deviceauth/authorize`。确认页使用 Client ID 查询参数 | 与获准客户端配套的实际端点 |
 | PKCE 回调和 Token 交换 | `/basispoints/deviceauth/callback` 和 `/oauth/token?unified=true`。轮询返回授权码、verifier、S256 challenge | 获准的回调和 Token 交换地址 |
 | JWT | 参考实现读取 `client_id`、账号、用户和 `exp` | 可作为本插件信任配置的 Issuer、Audience、JWKS，以及账号代表工作区时的签发方声明约定 |
-| BPS WSS | 参考项目记录 BPS WebSocket 传输，固定版本的模型兼容测试使用模拟服务 | 服务方确认与上述 OAuth 客户端、Audience 和获准模型配套的生成地址 |
+| BPS WSS | Codex-Manager 明确配置 `wss://bps.openai.com/basispoints/api/responses`，两项目验证相同传输路径 | 确认客户端及获准模型的真实生成权限 |
 | 真实验收 | 本地 fixture 可验证协议和签名失败路径 | 获准的测试账号由用户亲自确认设备码，随后验证批准的 WSS 地址和模型能返回完整 SSE |
 
-两个固定版本引用同一个 Excel 应用客户端标识。发布预设需获得本插件适用的服务方授权。内置模板保持未获准状态，默认选择逻辑通过含 OAuth 和 WSS 地址的本地签名 fixture 验证。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs) · [bps-local-public 设备码实现](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/internal/auth/device.go)
+插件内的 `codex-manager-bps` 参考配置预填两项目共用的 Excel Client ID，以及设备码申请、轮询、确认页、回调和 Token 交换地址。修改 Client ID 时，预设确认页上的 `client_id` 随之更新。WSS 采用 Codex-Manager 的 `WS_URL`。 [Codex-Manager 设备码实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs) · [Codex-Manager BPS 执行器](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/gateway/upstream/executor/bps.rs) · [bps-local-public 设备码实现](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/internal/auth/device.go)
+
+参考项目的 JWT 读取逻辑提供 `client_id`、账号、用户和 `exp` 的比对方式。插件的签名路径仍要求配置 Issuer、Audience 和 JWKS。`gpt-6.2-astra`、`gpt-6.2-sol` 作为模型输入提示，管理员选定的模型才写入白名单。 [Codex-Manager 凭据读取](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/bps.rs#L518) · [bps-local-public 模型兼容说明](https://github.com/sunboyzoey/bps-local-public/blob/c66fb41006baf7ede70af69a3e2f81af6a6c246b/docs/USAGE.md)

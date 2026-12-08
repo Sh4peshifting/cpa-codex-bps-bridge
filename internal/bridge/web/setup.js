@@ -70,7 +70,8 @@ export function firstSetup(onSaved, onManagementError) {
       input.value = fields[name] ?? (input instanceof HTMLSelectElement ? input.options[0].value : '');
     }
     const selected = presets.find((preset) => preset.id === presetControl.value);
-    byID('preset-status').textContent = !selected ? '' : selected.ready ? '预设已包含服务方批准的参数。' : '请填入服务方批准的参数。';
+    byID('preset-status').textContent = !selected ? '' : selected.ready ? '预设已包含服务方批准的参数。' :
+      selected.note ?? '请填入服务方批准的参数。';
     checkFields();
   }
 
@@ -141,7 +142,8 @@ export function firstSetup(onSaved, onManagementError) {
     byID('forward-websocket').value = activeFields['bps-websocket-url'] ?? '';
     models.value = (activeFields['bps-models'] ?? []).join(', ');
     const preset = presets.find((item) => item.id === activeFields['bps-preset']);
-    byID('preset-models').replaceChildren(...(preset?.fields['bps-models'] ?? []).map((model) => option(model)));
+    const candidates = preset?.model_candidates ?? preset?.fields['bps-models'] ?? [];
+    byID('preset-models').replaceChildren(...candidates.map((model) => option(model)));
     updateKeyState();
     feedback('forward-result', '');
     forwarding.scrollIntoView({block: 'nearest'});

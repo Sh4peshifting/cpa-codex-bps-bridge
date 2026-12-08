@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/url"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
@@ -17,11 +18,13 @@ import (
 var presetData []byte
 
 type oauthPreset struct {
-	ID         string         `json:"id"`
-	Label      string         `json:"label"`
-	Authorized bool           `json:"authorized"`
-	Default    bool           `json:"default,omitempty"`
-	Fields     map[string]any `json:"fields"`
+	ID              string         `json:"id"`
+	Label           string         `json:"label"`
+	Note            string         `json:"note,omitempty"`
+	Authorized      bool           `json:"authorized"`
+	Default         bool           `json:"default,omitempty"`
+	Fields          map[string]any `json:"fields"`
+	ModelCandidates []string       `json:"model_candidates,omitempty"`
 }
 
 func availablePresets() []oauthPreset {
@@ -47,6 +50,30 @@ func (preset oauthPreset) defaults() (settings, error) {
 	fields["bps-preset"] = "" // Inspect this preset without inheriting another default.
 	data, _ := json.Marshal(fields)
 	return parseSettings(data)
+}
+
+// Presets that identify the OAuth client in the browser URL follow an
+// explicit client ID override. A custom verification endpoint is left as-is.
+func (preset oauthPreset) verificationURL(raw, clientID string) string {
+	reference, _ := preset.Fields["bps-device-verification-url"].(string)
+	if reference == "" || raw == "" || clientID == "" {
+		return raw
+	}
+	base, err := url.Parse(reference)
+	if err != nil || !base.Query().Has("client_id") {
+		return raw
+	}
+	actual, err := url.Parse(raw)
+	if err != nil || actual.Scheme != base.Scheme || actual.Host != base.Host || actual.EscapedPath() != base.EscapedPath() {
+		return raw
+	}
+	query := actual.Query()
+	if query.Get("client_id") != clientID {
+		query.Set("client_id", clientID)
+		actual.RawQuery = query.Encode()
+		return actual.String()
+	}
+	return raw
 }
 
 func defaultPresetID() string {
@@ -200,8 +227,10 @@ func (p *Plugin) validateSetup(raw []byte) pluginapi.ManagementResponse {
 			return managementError(400, "bps_setup_invalid")
 		}
 		if id != active.preset {
-			values = map[string]any{"bps-enabled": active.enabled, "bps-models": values["bps-models"],
-				"bps-websocket-url": active.websocket}
+			values = map[string]any{"bps-enabled": active.enabled, "bps-models": values["bps-models"]}
+			if active.websocket != "" {
+				values["bps-websocket-url"] = active.websocket
+			}
 		}
 	}
 	values["bps-key-sha256"] = active.keyHash

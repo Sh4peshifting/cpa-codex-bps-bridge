@@ -4,8 +4,37 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"testing"
 )
+
+func TestCodexManagerReferencePreset(t *testing.T) {
+	fresh, err := parseSettings(nil)
+	if err != nil || fresh.oauthReady() || fresh.preset != "" {
+		t.Fatalf("reference preset was applied to a clean installation: %v", err)
+	}
+	preset, found := findPreset("codex-manager-bps")
+	if !found || preset.Authorized || len(preset.ModelCandidates) != 2 {
+		t.Fatal("incorrect reference preset metadata")
+	}
+	p := New("test", nil)
+	p.settings.Store(&fresh)
+	partial := p.validateSetup([]byte(`{"bps-preset":"codex-manager-bps"}`))
+	missing := decode[struct{ Missing []string }](t, partial.Body).Missing
+	if partial.StatusCode != 200 || !slices.Equal(missing, []string{"bps-audience", "bps-oauth-issuer", "bps-jwks-url"}) {
+		t.Fatalf("reference preset has unexpected missing fields: %v", missing)
+	}
+	complete := p.validateSetup([]byte(`{"bps-preset":"codex-manager-bps","bps-client-id":"approved-test-client",` +
+		`"bps-audience":"test-audience","bps-oauth-issuer":"https://issuer.invalid","bps-jwks-url":"https://issuer.invalid/jwks"}`))
+	patch := decode[struct{ Patch json.RawMessage }](t, complete.Body).Patch
+	cfg, err := parseSettings(patch)
+	if complete.StatusCode != 200 || err != nil || !cfg.oauthReady() || cfg.enabled || len(cfg.models) != 0 ||
+		cfg.websocket != "wss://bps.openai.com/basispoints/api/responses" ||
+		cfg.tokenEndpoint != "https://auth.openai.com/oauth/token?unified=true" ||
+		cfg.verifyURL != "https://auth.openai.com/api/accounts/deviceauth/authorize?client_id=approved-test-client" {
+		t.Fatalf("preset was not resolved with the caller's overrides: %v", err)
+	}
+}
 
 func TestSetupPresetAndConfigRevision(t *testing.T) {
 	p := New("test", nil)

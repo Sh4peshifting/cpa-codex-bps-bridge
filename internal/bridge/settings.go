@@ -70,8 +70,10 @@ func parseSettings(raw []byte) (settings, error) {
 	} else if !hasOAuthOverrides(fields) {
 		cfg.preset = defaultPresetID()
 	}
+	var preset oauthPreset
 	if cfg.preset != "" {
-		preset, found := findPreset(cfg.preset)
+		var found bool
+		preset, found = findPreset(cfg.preset)
 		if !found {
 			return cfg, errors.New("bps-preset is unknown")
 		}
@@ -152,6 +154,7 @@ func parseSettings(raw []byte) (settings, error) {
 	if cfg.verifyURL != "" && !safeVerificationURL(cfg.verifyURL) {
 		return cfg, errors.New("bps-device-verification-url must be an HTTPS URL")
 	}
+	cfg.verifyURL = preset.verificationURL(cfg.verifyURL, cfg.clientID)
 	if cfg.deviceFlow == "" {
 		cfg.deviceFlow = "rfc8628"
 		if cfg.devicePoll != "" {
