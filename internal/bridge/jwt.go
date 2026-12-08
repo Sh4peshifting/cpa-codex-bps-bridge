@@ -71,6 +71,14 @@ func verifySignedToken(ctx context.Context, client *http.Client, cfg *settings, 
 			return time.Time{}, errTokenMismatch
 		}
 	}
+	// Only issuers configured with this claim contract use the signed account
+	// ID as the workspace ID. An explicit conflicting value is never ignored.
+	if cfg.workspaceClaim == "account" {
+		if claims.Workspace != "" && claims.Workspace != claims.Account {
+			return time.Time{}, errTokenMismatch
+		}
+		claims.Workspace = claims.Account
+	}
 	if !claims.accountIdentity.complete() || claims.accountIdentity != expected {
 		return time.Time{}, errTokenMismatch
 	}

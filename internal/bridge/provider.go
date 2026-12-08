@@ -17,6 +17,8 @@ const (
 	provider       = "cpa-bps"
 	providerPrefix = provider + "/"
 	responses      = "openai-response"
+	chat           = "openai"
+	codex          = "codex"
 )
 
 func (p *Plugin) providerCall(method string, body []byte) []byte {
@@ -25,11 +27,24 @@ func (p *Plugin) providerCall(method string, body []byte) []byte {
 	case pluginabi.MethodFrontendAuthIdentifier, pluginabi.MethodExecutorIdentifier, pluginabi.MethodAuthIdentifier:
 		return success(map[string]string{"identifier": provider})
 	case pluginabi.MethodFrontendAuthAuthenticate:
-		return decodeCall(body, cfg.authenticate)
+		return decodeCall(body, func(req pluginapi.FrontendAuthRequest) []byte {
+			if cfg.enabled && req.Method == http.MethodGet && req.Path == "/v1/responses" &&
+				websocketUpgrade(req.Headers) && cfg.matchesKey(req.Headers) {
+				if status := p.sockets.open(req.Headers.Get("Sec-WebSocket-Key"), cfg.keyHash, time.Now()); status != 0 {
+					return success(pluginapi.FrontendAuthResponse{DenyStatusCode: status, DenyMessage: "BPS could not start a new WebSocket session"})
+				}
+			}
+			return cfg.authenticate(req)
+		})
 	case pluginabi.MethodModelRoute:
 		return decodeCall(body, cfg.route)
 	case pluginabi.MethodRequestInterceptBefore:
-		return decodeCall(body, cfg.beforeExecution)
+		return decodeCall(body, func(req pluginapi.RequestInterceptRequest) []byte {
+			if websocketUpgrade(req.Headers) && p.sockets.known(req.Headers.Get("Sec-WebSocket-Key")) && !cfg.authenticated(req.Metadata) {
+				return interceptError(403, "bps_key_required", "the BPS key has changed; start a new WebSocket connection")
+			}
+			return cfg.beforeExecution(req)
+		})
 	case pluginabi.MethodRequestComplete:
 		return decodeCall(body, func(req pluginapi.RequestCompletion) []byte {
 			p.clearDispatch(req.RequestID)
@@ -54,7 +69,7 @@ func (p *Plugin) providerCall(method string, body []byte) []byte {
 	case pluginabi.MethodAuthRefresh:
 		return ErrorEnvelope("unsupported_operation", "BPS credentials require manual reauthorization")
 	case pluginabi.MethodExecutorCountTokens, pluginabi.MethodExecutorHTTPRequest:
-		return executorError(http.StatusBadRequest, "bps_unsupported", "BPS supports HTTP Responses generation only")
+		return executorError(http.StatusBadRequest, "bps_unsupported", "BPS supports Responses and Chat Completions generation only")
 	default:
 		return ErrorEnvelope("unknown_method", "plugin does not implement this method")
 	}
@@ -75,12 +90,15 @@ func (cfg *settings) authenticate(req pluginapi.FrontendAuthRequest) []byte {
 	switch {
 	case !cfg.enabled:
 		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 503, DenyMessage: "BPS forwarding is disabled"})
-	case req.Method == http.MethodGet && req.Path == "/v1/models":
+	case req.Method == http.MethodGet && req.Path == "/v1/models" && req.Headers.Get("Upgrade") == "":
 		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
-	case req.Method != http.MethodPost || req.Path != "/v1/responses" || req.Headers.Get("Upgrade") != "":
-		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 400, DenyMessage: "BPS key supports POST /v1/responses and GET /v1/models"})
+	case req.Method == http.MethodGet && req.Path == "/v1/responses" && websocketUpgrade(req.Headers):
+		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
+	case req.Method == http.MethodPost && req.Headers.Get("Upgrade") == "" &&
+		(req.Path == "/v1/responses" || req.Path == "/v1/chat/completions"):
+		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
 	default:
-		return success(pluginapi.FrontendAuthResponse{Authenticated: true, Principal: cfg.principal()})
+		return success(pluginapi.FrontendAuthResponse{DenyStatusCode: 400, DenyMessage: "BPS key supports Responses, Chat Completions and GET /v1/models"})
 	}
 }
 
@@ -113,7 +131,7 @@ func (cfg *settings) authenticated(metadata map[string]any) bool {
 }
 
 func (cfg *settings) route(req pluginapi.ModelRouteRequest) []byte {
-	if !cfg.enabled || !cfg.authenticated(req.Metadata) || req.SourceFormat != responses ||
+	if !cfg.enabled || !cfg.authenticated(req.Metadata) || (req.SourceFormat != responses && req.SourceFormat != chat) ||
 		!cfg.hasModel(req.RequestedModel) {
 		return success(pluginapi.ModelRouteResponse{})
 	}
@@ -136,8 +154,8 @@ func (cfg *settings) beforeExecution(req pluginapi.RequestInterceptRequest) []by
 		return interceptError(403, "bps_key_isolation", "use a BPS-only key outside CPA's ordinary key list")
 	case !cfg.enabled:
 		return interceptError(503, "bps_disabled", "BPS forwarding is disabled")
-	case req.SourceFormat != responses:
-		return interceptError(400, "bps_unsupported", "BPS supports HTTP Responses generation only")
+	case req.SourceFormat != responses && req.SourceFormat != chat:
+		return interceptError(400, "bps_unsupported", "BPS supports Responses and Chat Completions generation only")
 	case !cfg.hasModel(req.RequestedModel):
 		return interceptError(400, "bps_model_not_enabled", "the requested model is not enabled for BPS")
 	case req.Model != providerPrefix+req.RequestedModel:
@@ -183,7 +201,7 @@ func (cfg *settings) modelsForAuth(req pluginapi.AuthModelRequest) []byte {
 		for _, model := range cfg.models {
 			result.Models = append(result.Models, pluginapi.ModelInfo{
 				ID: providerPrefix + model, DisplayName: model, OwnedBy: provider, Object: "model",
-				SupportedInputModalities: []string{"text"}, SupportedOutputModalities: []string{"text"},
+				SupportedInputModalities: []string{"text", "image"}, SupportedOutputModalities: []string{"text"},
 			})
 		}
 	}

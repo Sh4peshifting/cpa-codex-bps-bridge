@@ -6,26 +6,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
+	"strings"
 )
 
 type message struct {
-	Type    string    `json:"type"`
-	Role    string    `json:"role"`
-	Content []content `json:"content"`
-}
-
-type content struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type    string           `json:"type"`
+	Role    string           `json:"role"`
+	Content []map[string]any `json:"content"`
 }
 
 func textMessage(role, text string) message {
-	return message{"message", role, []content{{"input_text", text}}}
+	return message{"message", role, []map[string]any{{"type": "input_text", "text": text}}}
 }
 
 type preparedFrame struct {
-	payload   []byte
-	functions map[string]bool
+	payload    []byte
+	functions  map[string]string
+	structured *structuredOutput
 }
 
 func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
@@ -35,7 +34,7 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 	}
 	for key, value := range fields {
 		switch key {
-		case "model", "input", "instructions", "stream", "reasoning", "reasoning_effort", "tools", "tool_choice":
+		case "model", "input", "instructions", "stream", "reasoning", "reasoning_effort", "tools", "tool_choice", "text":
 		case "store", "background", "parallel_tool_calls":
 			if !bytes.Equal(value, []byte("false")) && !bytes.Equal(value, []byte("null")) {
 				return nil, errors.New("BPS cannot preserve the requested Responses options")
@@ -59,6 +58,13 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 	if err != nil {
 		return nil, err
 	}
+	structured, outputInstructions, err := prepareStructured(fields["text"])
+	if err != nil {
+		return nil, err
+	}
+	if structured != nil && len(functions) > 0 {
+		return nil, errors.New("BPS structured output cannot be combined with active tools")
+	}
 	var input []any
 	if rawInstructions := fields["instructions"]; len(rawInstructions) > 0 {
 		var instructions string
@@ -72,6 +78,9 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 	if toolInstructions != "" {
 		input = append(input, textMessage("developer", toolInstructions))
 	}
+	if outputInstructions != "" {
+		input = append(input, textMessage("developer", outputInstructions))
+	}
 	var text string
 	rawInput := bytes.TrimSpace(fields["input"])
 	if len(rawInput) > 0 && rawInput[0] == '"' && json.Unmarshal(rawInput, &text) == nil {
@@ -81,12 +90,21 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 		if json.Unmarshal(rawInput, &items) != nil || len(items) == 0 {
 			return nil, errors.New("BPS requires text input or a full conversation history")
 		}
-		calls := make(map[string]bool)
+		calls := make(map[string]string)
+		var pending string
 		for _, item := range items {
 			var kind string
 			_ = json.Unmarshal(item["type"], &kind)
-			if kind == "function_call" || kind == "function_call_output" {
-				converted, err := functionHistory(item, kind, calls)
+			if kind == "function_call" || kind == "function_call_output" || kind == "custom_tool_call" || kind == "custom_tool_call_output" {
+				converted, err := functionHistory(item, kind, calls, &pending)
+				if err != nil {
+					return nil, err
+				}
+				input = append(input, converted)
+				continue
+			}
+			if kind == "reasoning" {
+				converted, err := historyReasoning(item)
 				if err != nil {
 					return nil, err
 				}
@@ -99,10 +117,8 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 			}
 			input = append(input, converted)
 		}
-		for _, completed := range calls {
-			if !completed {
-				return nil, errors.New("BPS function history must include the result of each call")
-			}
+		if pending != "" {
+			return nil, errors.New("BPS tool history must include the result of each call")
 		}
 	}
 	effort := "medium"
@@ -129,7 +145,7 @@ func prepareFrame(raw []byte, model string) (*preparedFrame, error) {
 	if len(payload) > 2<<20 {
 		return nil, errors.New("converted BPS request exceeds the size limit")
 	}
-	return &preparedFrame{payload: payload, functions: functions}, err
+	return &preparedFrame{payload: payload, functions: functions, structured: structured}, err
 }
 
 func nonce() string {
@@ -144,10 +160,13 @@ func historyMessage(item map[string]json.RawMessage) (message, error) {
 	var kind, role, text string
 	for key := range item {
 		switch key {
-		case "type", "role", "content":
+		case "type", "role", "content", "id", "status":
 		default:
-			return message{}, errors.New("BPS history requires complete text messages")
+			return message{}, errors.New("BPS history requires complete messages")
 		}
+	}
+	if status := item["status"]; len(status) > 0 && !bytes.Equal(status, []byte(`"completed"`)) {
+		return message{}, errors.New("BPS history requires complete messages")
 	}
 	json.Unmarshal(item["type"], &kind)
 	json.Unmarshal(item["role"], &role)
@@ -160,15 +179,84 @@ func historyMessage(item map[string]json.RawMessage) (message, error) {
 	}
 	var list []map[string]json.RawMessage
 	if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
-		return message{}, errors.New("BPS history must contain text content")
+		return message{}, errors.New("BPS history messages require content")
 	}
 	normalized := message{Type: "message", Role: role}
 	for _, entry := range list {
-		if len(entry) != 2 || json.Unmarshal(entry["type"], &kind) != nil ||
-			(kind != "input_text" && kind != "output_text") || json.Unmarshal(entry["text"], &text) != nil {
-			return message{}, errors.New("BPS history must contain text content only")
+		if json.Unmarshal(entry["type"], &kind) != nil {
+			return message{}, errors.New("invalid BPS history content")
 		}
-		normalized.Content = append(normalized.Content, content{"input_text", text})
+		switch {
+		case kind == "input_image" && role == "user":
+			image, err := historyImage(entry)
+			if err != nil {
+				return message{}, err
+			}
+			normalized.Content = append(normalized.Content, image)
+		case kind == "input_text" || kind == "output_text":
+			if json.Unmarshal(entry["text"], &text) != nil {
+				return message{}, errors.New("invalid BPS history text")
+			}
+			for key := range entry {
+				if key != "type" && key != "text" && !(kind == "output_text" && (key == "annotations" || key == "logprobs")) {
+					return message{}, errors.New("BPS received an unsupported text history field")
+				}
+			}
+			normalized.Content = append(normalized.Content, map[string]any{"type": "input_text", "text": text})
+		default:
+			return message{}, errors.New("BPS history supports text and HTTPS user images")
+		}
 	}
 	return normalized, nil
+}
+
+func historyImage(entry map[string]json.RawMessage) (map[string]any, error) {
+	invalid := errors.New("BPS image input requires a public HTTPS URL and optional detail")
+	var address string
+	if json.Unmarshal(entry["image_url"], &address) != nil || len(address) > 8192 {
+		return nil, invalid
+	}
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return nil, invalid
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if !strings.Contains(host, ".") || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return nil, invalid
+	}
+	// Use public DNS names. The BPS service fetches the URL, so the plugin never resolves or downloads it.
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil, invalid
+	}
+	image := map[string]any{"type": "input_image", "image_url": address}
+	for key, value := range entry {
+		switch key {
+		case "type", "image_url":
+		case "detail":
+			var detail string
+			if json.Unmarshal(value, &detail) != nil || (detail != "auto" && detail != "low" && detail != "high") {
+				return nil, invalid
+			}
+			image[key] = detail
+		default:
+			return nil, invalid
+		}
+	}
+	return image, nil
+}
+
+func historyReasoning(item map[string]json.RawMessage) (map[string]any, error) {
+	invalid := errors.New("BPS reasoning history requires upstream encrypted_content")
+	for key := range item {
+		switch key {
+		case "type", "id", "summary", "encrypted_content":
+		default:
+			return nil, invalid
+		}
+	}
+	var opaque string
+	if json.Unmarshal(item["encrypted_content"], &opaque) != nil || opaque == "" {
+		return nil, invalid
+	}
+	return map[string]any{"type": "reasoning", "summary": []any{}, "encrypted_content": opaque}, nil
 }

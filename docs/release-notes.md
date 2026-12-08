@@ -1,19 +1,22 @@
 # CPA Codex BPS Bridge
 
-The bridge provides an independent BPS provider for CLIProxyAPI v8.1.15. The
-dedicated CPA caller key selects BPS for supported model names. Existing
-Codex model names are accepted for HTTP Responses requests.
+Requires CLIProxyAPI v8.1.15 with native plugin support. A dedicated CPA key
+routes supported Codex model names through BPS. Ordinary CPA keys retain
+CPA's native routing.
 
-- Includes independent device authorization, identity binding, text Responses
-  and client function calls with text results over an approved BPS WebSocket transport.
-- Tested with mock OAuth and WebSocket services. Live upstream access
-  requires a service-approved client, endpoint and account permissions.
-- Adds guided first-run setup in the CPA management panel, including
-  device-flow presets, a dedicated CPA key, and configuration verification.
-- Verifies BPS JWT signatures with trusted JWKS and supports token
-  introspection. Authorization checks the account, user, and workspace.
-- Device-flow presets require service-approved OAuth and BPS configuration.
-- Native packages cover Linux, Windows, and macOS on amd64 and arm64.
-  Each archive includes the plugin library, LICENSE and NOTICE. Verify
-  every archive against `checksums.txt`.
-- See [installation, upgrade and removal](https://github.com/Sh4peshifting/cpa-codex-bps-bridge/blob/HEAD/docs/operations.md).
+## Changes in v0.3.0
+
+- Guide first-run setup from account authorization through an SSE test.
+  New installations use the built-in device authorization preset.
+- Add browser OAuth with PKCE for registered custom clients. Custom
+  configurations can continue to use signed JWTs or token introspection.
+- Add Chat Completions, Responses WebSocket sessions, and structured JSON
+  output. Expand support for HTTPS images and serial client tools.
+
+CI exercises the flows with local OAuth and BPS fixtures. Live access
+requires service-approved clients and account permissions. See the full
+[client compatibility notes](https://github.com/bul1horn/cpa-codex-bps-bridge/blob/v0.3.0/README.md#客户端兼容性).
+
+Native ZIPs cover Linux, Windows, and macOS on amd64 and arm64. Verify
+each ZIP against checksums.txt before installing. See the
+[installation, upgrade and removal instructions](https://github.com/bul1horn/cpa-codex-bps-bridge/blob/v0.3.0/docs/operations.md).

@@ -9,8 +9,9 @@ plugins:
       page-size: 20
       bps-enabled: false
       bps-timeout-seconds: 120
-      # Configure these using the service-approved BPS integration.
-      # bps-preset: "bps-device" # optional protocol preset, with explicit overrides below
+      # The bundled codex-manager-bps preset is automatic on a clean setup.
+      # For a custom OAuth integration, use a protocol preset or an empty preset ID.
+      # bps-preset: "bps-device"
       # bps-device-flow: "bps-pkce" # or "rfc8628"
       # bps-key-sha256: "<64 hexadecimal characters>"
       # bps-models: ["<original Codex model ID approved for BPS>"]
@@ -22,10 +23,14 @@ plugins:
       # bps-proxy-url: "direct" # fallback when the linked Codex file has no proxy_url
       # bps-ca-file: "/path/to/approved-private-ca.pem"
       # bps-device-url: "https://auth.example.invalid/device"
+      # Optional browser OAuth for a custom registered client.
+      # bps-browser-authorize-url: "https://auth.example.invalid/oauth/authorize"
+      # bps-browser-redirect-url: "https://cpa.example.invalid/v0/resource/plugins/cpa-codex-bps-bridge/oauth-callback.html"
       # bps-token-url: "https://auth.example.invalid/token"
       # bps-verification-mode: "jwt" # or "introspection" (the legacy default)
       # bps-oauth-issuer: "https://auth.example.invalid" # required for JWT
       # bps-jwks-url: "https://auth.example.invalid/jwks" # required for JWT (RS256)
+      # bps-jwt-workspace-claim: "account" # only when the issuer defines its signed account ID as the workspace ID
       # bps-introspection-url: "https://auth.example.invalid/introspect" # for introspection
       # bps-client-id: "<approved OAuth client ID>"
       # bps-audience: "<approved token audience>"

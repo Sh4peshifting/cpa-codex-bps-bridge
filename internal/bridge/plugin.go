@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -27,7 +28,9 @@ type Plugin struct {
 	settings   atomic.Pointer[settings]
 	bindingMu  sync.Mutex
 	logins     map[string]*loginState
+	sockets    socketSessions
 	active     chan struct{}
+	starts     *rate.Limiter
 	dispatched sync.Map
 }
 
@@ -54,7 +57,10 @@ type registration struct {
 }
 
 func New(version string, callHost func(string, []byte) ([]byte, error)) *Plugin {
-	p := &Plugin{version: version, callHost: callHost, logins: make(map[string]*loginState), active: make(chan struct{}, 64)}
+	p := &Plugin{
+		version: version, callHost: callHost, logins: make(map[string]*loginState),
+		active: make(chan struct{}, 64), starts: rate.NewLimiter(8, 2),
+	}
 	p.settings.Store(&settings{pageSize: defaultPerPage, timeoutSeconds: 120})
 	return p
 }
@@ -122,7 +128,7 @@ func (p *Plugin) configure(body []byte) []byte {
 			"model_router": true, "request_interceptor": true, "request_interceptor_omit_body_before": true,
 			"request_interceptor_omit_body_after": true, "request_lifecycle_plugin": true, "auth_provider": true, "model_provider": true,
 			"executor": true, "executor_model_scope": "oauth", "response_interceptor": true,
-			"executor_input_formats": []string{responses}, "executor_output_formats": []string{responses},
+			"executor_input_formats": []string{responses, chat}, "executor_output_formats": []string{codex, responses},
 		},
 	})
 }
@@ -152,6 +158,8 @@ func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 			{Method: http.MethodGet, Path: management + "/accounts"},
 			{Method: http.MethodPost, Path: management + "/bps/start"},
 			{Method: http.MethodPost, Path: management + "/bps/poll"},
+			{Method: http.MethodPost, Path: management + "/bps/browser/start"},
+			{Method: http.MethodPost, Path: management + "/bps/browser/finish"},
 			{Method: http.MethodPost, Path: management + "/bps/toggle"},
 			{Method: http.MethodPost, Path: management + "/bps/unbind"},
 		},

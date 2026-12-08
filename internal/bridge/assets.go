@@ -16,16 +16,18 @@ var resources = []pluginapi.ResourceRoute{
 	{Path: "/app.js"},
 	{Path: "/session.js"},
 	{Path: "/setup.js"},
+	{Path: "/oauth-callback.html"},
+	{Path: "/oauth-callback.js"},
 }
 
 func serveResource(path string) pluginapi.ManagementResponse {
 	var contentType string
 	switch path {
-	case "index.html":
+	case "index.html", "oauth-callback.html":
 		contentType = "text/html; charset=utf-8"
 	case "app.css":
 		contentType = "text/css; charset=utf-8"
-	case "app.js", "session.js", "setup.js":
+	case "app.js", "session.js", "setup.js", "oauth-callback.js":
 		contentType = "text/javascript; charset=utf-8"
 	default:
 		return managementError(http.StatusNotFound, "not_found")

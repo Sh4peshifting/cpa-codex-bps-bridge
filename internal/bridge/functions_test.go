@@ -43,7 +43,7 @@ func TestNativeFunctionRelayOnlyEmitsDeclaredJSONCalls(t *testing.T) {
 		}
 		call := functionCall{Type: "function_call", ID: "fc_one", CallID: "call_one", Name: nativeFunction,
 			Status: "completed", Arguments: string(outer)}
-		r := functionRelay{allowed: map[string]bool{"lookup": true}}
+		r := functionRelay{allowed: map[string]string{"lookup": "function"}}
 		emitted := 0
 		emit := func(map[string]any) error { emitted++; return nil }
 		translated, err := r.finish(call, 0, emit)
