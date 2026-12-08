@@ -5,7 +5,7 @@
 | 项目 | 版本或提交 | 许可证及参考范围 |
 | --- | --- | --- |
 | CLIProxyAPI | [v8.1.18 · 4b6f627](https://github.com/router-for-me/CLIProxyAPI/tree/4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2) | MIT。参考 ABI、管理鉴权、SIWC、调度、安装器及原生插件示例。模块固定为 `github.com/router-for-me/CLIProxyAPI/v8 v8.1.18`。 |
-| Cli-Proxy-API-Management-Center | [v1.29.5 · d4c948e](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/tree/d4c948e95278cd73f8b9f9a1d949bb43f90cdd3d) | MIT。参考资源 iframe、主题、登录态、通知浮层、授权弹窗、认证卡片和 API 密钥管理。 |
+| Cli-Proxy-API-Management-Center | [v1.29.5 · d4c948e](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/tree/d4c948e95278cd73f8b9f9a1d949bb43f90cdd3d) | MIT。参考资源 iframe、主题、登录态、通知浮层、授权弹窗、凭据卡片、请求统计、详情面板和 API 密钥管理。 |
 | CLIProxyAPI-Plugins-Store | [2742bb5](https://github.com/router-for-me/CLIProxyAPI-Plugins-Store/tree/2742bb5777a563da66f0653b6c3aaf237fe9b5ec) | MIT。参考 schema v1、资产命名、ZIP、校验和及收录要求。 |
 | bps-local-public | [c66fb41](https://github.com/sunboyzoey/bps-local-public/tree/c66fb41006baf7ede70af69a3e2f81af6a6c246b) | 基线 Unlicense。仓库明确说明 `internal/basispoints` 的完整版权、许可文本及中间修改许可未核实。仅参考公开的接口行为，未复制该组件。 |
 | Codex-Manager | [0dafb64](https://github.com/qxcnm/Codex-Manager/tree/0dafb64bc782281b891e66cb583b7588fa7f903a) | MIT。参考独立凭据、账号校验、实验性 BPS 路由及授权边界，不复制实现。 |
@@ -38,3 +38,5 @@ CPA C ABI 版本为 1。SDK RPC schema 版本为 11，schema 6 起支持无 HTML
 - Codex-Manager 从原生 `/backend-api/codex/models?client_version=...` 按账号读取候选，账号和代理由已选 Codex 认证决定。插件读取 slug / ID、显示名称和响应中的思考级别。目录无法证明 BPS 生成权限。 [账号模型实现](https://github.com/qxcnm/Codex-Manager/blob/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/account/account_models.rs)
 - 参考 Codex-Manager 的历史转换、压缩参数、工具选择和完整工具调用验证。CPA 提供 Responses WebSocket 历史展开及 Codex → Chat 响应转换。服务方控制实际生成能力。 [BPS 协议实现](https://github.com/qxcnm/Codex-Manager/tree/0dafb64bc782281b891e66cb583b7588fa7f903a/crates/service/src/gateway/bps_protocol) · [CPA WebSocket 处理器](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.18/sdk/api/handlers/openai/openai_responses_websocket.go)
 - 管理交互参考 CPA 管理面板 v1.29.5 的通知、授权对话框和凭据卡片。插件静态资源随库打包。 [管理面板源代码](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/tree/v1.29.5/src)
+
+- CPA 的认证文件回调公开运行时成功 / 失败计数和近期时间段。插件保存文件时，CPA 按元数据设置优先级和调度权重。 [认证文件回调](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.18/internal/pluginhost/auth_callbacks.go) · [认证文件卡片与详情](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/tree/v1.29.5/src/features/authFiles/components)

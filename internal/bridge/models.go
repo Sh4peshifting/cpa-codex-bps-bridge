@@ -1,11 +1,13 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -55,56 +57,169 @@ func (p *Plugin) refreshModels(raw []byte) pluginapi.ManagementResponse {
 	if len(raw) > 1024 || json.Unmarshal(raw, &input) != nil || input.AuthIndex == "" || len(input.AuthIndex) > 128 {
 		return managementError(400, "invalid_binding_request")
 	}
-	index := input.AuthIndex
+	if !p.catalogFetch.TryLock() {
+		return managementError(http.StatusTooManyRequests, "bps_catalog_syncing")
+	}
+	defer p.catalogFetch.Unlock()
+	catalog, status, err := p.syncModelCatalog(context.Background(), input.AuthIndex)
+	if err != nil {
+		return managementError(status, err.Error())
+	}
+	return managementJSON(http.StatusOK, map[string]any{"catalog": catalog})
+}
+
+func (p *Plugin) syncModelCatalog(ctx context.Context, index string) (*modelSnapshot, int, error) {
 	cfg := p.settings.Load()
 	cred, err := p.credentialFor(index)
-	if err != nil || !cred.matchesOAuth(cfg) {
-		return managementError(409, "bps_reauthorization_required")
+	if err != nil || !cred.matchesOAuth(cfg) || !cred.Expires.After(time.Now()) {
+		return nil, 409, errors.New("bps_reauthorization_required")
 	}
 	id, _, err := p.codexIdentity(index)
 	if err != nil || id != cred.Identity {
-		return managementError(409, "codex_identity_changed")
+		return nil, 409, errors.New("codex_identity_changed")
 	}
 	doc, err := hostResult[pluginapi.HostAuthGetResponse](p, pluginabi.MethodHostAuthGet, pluginapi.HostAuthGetRequest{AuthIndex: index})
 	file, parseErr := parseCodexFile(doc.JSON)
 	if err != nil || parseErr != nil || file.AccessToken == "" || file.identity() != id {
-		return managementError(409, "codex_identity_unavailable")
+		return nil, 409, errors.New("codex_identity_unavailable")
 	}
 
 	client, err := upstreamClient(cfg.proxyForAccount(file.ProxyURL), cfg.caFile)
 	if err != nil {
-		return managementError(409, "bps_transport_configuration_invalid")
+		return nil, 409, errors.New("bps_transport_configuration_invalid")
 	}
 	defer client.CloseIdleConnections()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	catalog, status, err := discoverModels(ctx, client, file.AccessToken, id.Account, p.version)
 	if err != nil {
 		switch status {
 		case 401, 403, 429:
-			return managementError(status, "bps_native_models_denied")
+			return nil, status, errors.New("bps_native_models_denied")
 		default:
-			return managementError(502, "bps_native_models_unavailable")
+			return nil, 502, errors.New("bps_native_models_unavailable")
 		}
 	}
 
-	p.bindingMu.Lock()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for !p.bindingMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, 503, errors.New("bps_native_models_unavailable")
+		case <-ticker.C:
+		}
+	}
 	defer p.bindingMu.Unlock()
+	if ctx.Err() != nil {
+		return nil, 503, errors.New("bps_native_models_unavailable")
+	}
 	active := p.settings.Load()
 	current, err := p.credentialFor(index)
 	currentID, _, identityErr := p.codexIdentity(index)
 	if err != nil || identityErr != nil || currentID != id || current.Identity != id ||
 		current.Token != cred.Token || !current.matchesOAuth(active) || !cfg.sameOAuth(active) {
-		return managementError(409, "codex_identity_changed")
+		return nil, 409, errors.New("codex_identity_changed")
 	}
 	if current.Catalog != nil && !catalog.FetchedAt.After(current.Catalog.FetchedAt) {
-		return managementJSON(http.StatusOK, map[string]any{"catalog": current.Catalog})
+		return current.Catalog, 200, nil
 	}
 	current.Catalog = catalog
 	if p.writeCredential(current) != nil {
-		return managementError(503, "bps_credential_save_failed")
+		return nil, 503, errors.New("bps_credential_save_failed")
 	}
-	return managementJSON(http.StatusOK, map[string]any{"catalog": catalog})
+	return catalog, 200, nil
+}
+
+type catalogBinding struct {
+	index   string
+	expires time.Time
+	catalog *modelSnapshot
+}
+
+func (p *Plugin) catalogBindings() ([]catalogBinding, error) {
+	entries, err := p.authFiles()
+	if err != nil {
+		return nil, err
+	}
+	files := bpsFileIndex(entries)
+	cfg := p.settings.Load()
+	now := time.Now()
+	var bindings []catalogBinding
+	for _, entry := range entries {
+		if !isCodexFile(entry) || entry.AuthIndex == "" || entry.Disabled || entry.Status == "disabled" {
+			continue
+		}
+		bps, ok := files[credentialFilename(entry.AuthIndex)]
+		if !ok {
+			continue
+		}
+		cred, err := p.credentialByIndex(bps.AuthIndex, entry.AuthIndex)
+		if err == nil && cred.matchesOAuth(cfg) && cred.Expires.After(now) {
+			bindings = append(bindings, catalogBinding{index: entry.AuthIndex, expires: cred.Expires, catalog: cred.Catalog})
+		}
+	}
+	return bindings, nil
+}
+
+type catalogCandidate struct {
+	discoveredModel
+	Accounts int `json:"accounts"`
+}
+
+func (p *Plugin) catalogPage(query url.Values) pluginapi.ManagementResponse {
+	request, err := parsePageQuery(query, 100)
+	if err != nil || request.status != "" {
+		return managementError(http.StatusBadRequest, "bps_invalid_catalog_query")
+	}
+	bindings, err := p.catalogBindings()
+	if err != nil {
+		return managementError(503, "host_auth_list_unavailable")
+	}
+
+	candidates := make(map[string]catalogCandidate)
+	var updated time.Time
+	synced := 0
+	for _, binding := range bindings {
+		if binding.catalog == nil {
+			continue
+		}
+		synced++
+		if binding.catalog.FetchedAt.After(updated) {
+			updated = binding.catalog.FetchedAt
+		}
+		for _, model := range binding.catalog.Models {
+			if !modelName.MatchString(model.ID) {
+				continue
+			}
+			key := model.ID
+			row := candidates[key]
+			row.ID, row.Name = model.ID, firstIdentity(row.Name, model.Name)
+			row.Accounts++
+			for _, effort := range model.Efforts {
+				if !slices.Contains(row.Efforts, effort) {
+					row.Efforts = append(row.Efforts, effort)
+				}
+			}
+			candidates[key] = row
+		}
+	}
+	items := make([]catalogCandidate, 0, len(candidates))
+	for _, item := range candidates {
+		if request.search != "" && !strings.Contains(strings.ToLower(item.ID+" "+item.Name), request.search) {
+			continue
+		}
+		items = append(items, item)
+	}
+	slices.SortFunc(items, func(a, b catalogCandidate) int { return cmp.Compare(a.ID, b.ID) })
+	total := len(items)
+	pages := max(1, (total+request.pageSize-1)/request.pageSize)
+	page := min(request.page, pages)
+	start := (page - 1) * request.pageSize
+	return managementJSON(http.StatusOK, map[string]any{
+		"models": items[start:min(start+request.pageSize, total)], "total": total, "page": page, "pages": pages,
+		"synced_accounts": synced, "accounts": len(bindings), "updated_at": updated,
+	})
 }
 
 func discoverModels(ctx context.Context, client *http.Client, accessToken, account, version string) (*modelSnapshot, int, error) {

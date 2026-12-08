@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -23,15 +24,20 @@ const (
 )
 
 type Plugin struct {
-	version    string
-	callHost   func(string, []byte) ([]byte, error)
-	settings   atomic.Pointer[settings]
-	bindingMu  sync.Mutex
-	logins     map[string]*loginState
-	sockets    socketSessions
-	active     chan struct{}
-	starts     *rate.Limiter
-	dispatched sync.Map
+	version          string
+	callHost         func(string, []byte) ([]byte, error)
+	settings         atomic.Pointer[settings]
+	bindingMu        sync.Mutex
+	logins           map[string]*loginState
+	sockets          socketSessions
+	active           chan struct{}
+	starts           *rate.Limiter
+	dispatched       sync.Map
+	catalogLifecycle sync.Mutex
+	catalogFetch     sync.Mutex
+	catalogWake      chan struct{}
+	catalogCancel    context.CancelFunc
+	catalogDone      chan struct{}
 }
 
 type envelope struct {
@@ -59,7 +65,7 @@ type registration struct {
 func New(version string, callHost func(string, []byte) ([]byte, error)) *Plugin {
 	p := &Plugin{
 		version: version, callHost: callHost, logins: make(map[string]*loginState),
-		active: make(chan struct{}, 64), starts: rate.NewLimiter(8, 2),
+		active: make(chan struct{}, 64), starts: rate.NewLimiter(8, 2), catalogWake: make(chan struct{}, 1),
 	}
 	cfg := bundledSettings()
 	p.settings.Store(&cfg)
@@ -71,6 +77,7 @@ func (p *Plugin) Call(method string, body []byte) []byte {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		return p.configure(body)
 	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
+		p.stopCatalogSync()
 		return success(struct{}{})
 	case pluginabi.MethodManagementRegister:
 		var req pluginapi.ManagementRegistrationRequest
@@ -104,6 +111,7 @@ func (p *Plugin) configure(body []byte) []byte {
 		return ErrorEnvelope("invalid_config", err.Error())
 	}
 	p.settings.Store(&cfg)
+	p.startCatalogSync()
 	return success(registration{
 		SchemaVersion: schema,
 		Metadata: pluginapi.Metadata{
@@ -118,7 +126,7 @@ func (p *Plugin) configure(body []byte) []byte {
 				Description: "Codex 诊断列表的默认每页数量，1 至 100。保存后对下一次列表请求生效。",
 			}, {
 				Name: "bps-enabled", Type: pluginapi.ConfigFieldTypeBoolean, Default: false,
-				Description: "开放 BPS 请求。请在插件设置中管理 API 密钥，并为授权账号同步模型。",
+				Description: "开放 BPS 请求。请在插件设置中管理 API 密钥。",
 			}, {
 				Name: "bps-timeout-seconds", Type: pluginapi.ConfigFieldTypeInteger, Default: 120,
 				Description: "单次 BPS 请求的总超时，5 至 600 秒。",
@@ -158,6 +166,8 @@ func (p *Plugin) routes() pluginapi.ManagementRegistrationResponse {
 			{Method: http.MethodGet, Path: management + "/models"},
 			{Method: http.MethodPost, Path: management + "/models"},
 			{Method: http.MethodGet, Path: management + "/accounts"},
+			{Method: http.MethodGet, Path: management + "/accounts/detail"},
+			{Method: http.MethodPost, Path: management + "/accounts/routing"},
 			{Method: http.MethodPost, Path: management + "/bps/start"},
 			{Method: http.MethodPost, Path: management + "/bps/poll"},
 			{Method: http.MethodPost, Path: management + "/bps/browser/start"},

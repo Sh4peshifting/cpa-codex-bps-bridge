@@ -33,6 +33,8 @@ type credential struct {
 	Expires       time.Time       `json:"expires_at"`
 	ProxyURL      string          `json:"proxy_url,omitempty"`
 	Disabled      bool            `json:"disabled"`
+	Priority      json.RawMessage `json:"priority,omitempty"`
+	Weight        json.RawMessage `json:"weight,omitempty"`
 }
 
 func parseCredential(raw []byte) (credential, bool) {
@@ -135,7 +137,7 @@ func validProxy(raw string) bool {
 }
 
 func clearBinding(cred credential) credential {
-	return credential{Type: provider, BoundIndex: cred.BoundIndex, Disabled: true}
+	return credential{Type: provider, BoundIndex: cred.BoundIndex, Disabled: true, Priority: cred.Priority, Weight: cred.Weight}
 }
 
 // The host has no auth-delete callback. Reconcile independent BPS files
@@ -181,6 +183,14 @@ func (p *Plugin) writeCredential(cred credential) error {
 }
 
 func (p *Plugin) credentialFor(index string) (credential, error) {
+	cred, err := p.storedCredential(index)
+	if err == nil && cred.Token == "" {
+		return credential{}, errBindingMissing
+	}
+	return cred, err
+}
+
+func (p *Plugin) storedCredential(index string) (credential, error) {
 	entries, err := p.authFiles()
 	if err != nil {
 		return credential{}, err
@@ -190,20 +200,28 @@ func (p *Plugin) credentialFor(index string) (credential, error) {
 		if entry.Provider != provider || entry.Name != name || entry.Source != "file" || entry.RuntimeOnly {
 			continue
 		}
-		return p.credentialByIndex(entry.AuthIndex, index)
+		return p.readCredential(entry.AuthIndex, index)
 	}
 	return credential{}, errBindingMissing
 }
 
 func (p *Plugin) credentialByIndex(index, bound string) (credential, error) {
+	cred, err := p.readCredential(index, bound)
+	if err == nil && cred.Token == "" {
+		return credential{}, errBindingMissing
+	}
+	return cred, err
+}
+
+func (p *Plugin) readCredential(index, bound string) (credential, error) {
 	doc, err := hostResult[pluginapi.HostAuthGetResponse](p, pluginabi.MethodHostAuthGet,
 		pluginapi.HostAuthGetRequest{AuthIndex: index})
 	if err != nil {
 		return credential{}, err
 	}
 	cred, valid := parseCredential(doc.JSON)
-	if cred.Type == provider && cred.BoundIndex == bound && cred.Disabled && cred.Token == "" {
-		return credential{}, errBindingMissing
+	if cred.Type == provider && cred.BoundIndex == bound && cred.Disabled && cred.Token == "" && !cred.Identity.usable() {
+		return cred, nil
 	}
 	if !valid || cred.BoundIndex != bound {
 		return credential{}, errors.New("invalid BPS binding")

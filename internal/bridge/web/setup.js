@@ -2,13 +2,6 @@ import {managementGet, managementPatch, managementPost} from './session.js';
 
 const el = (id) => document.getElementById(id);
 const keyPrefix = 'bps-api-key-';
-const labels = {
-  client_id: 'OAuth 客户端 ID', pkce: 'PKCE 校验方式', authorization_url: '浏览器授权地址', browser_redirect_url: '浏览器回调地址',
-  device_url: '设备码申请地址', device_poll_url: '设备码轮询地址', device_verification_url: '设备码验证页面',
-  device_redirect_url: '设备码交换回调', token_url: 'Token 交换地址', websocket_url: 'BPS WebSocket 地址',
-  models_url: '原生 Codex 模型目录地址',
-};
-
 function button(label, run) {
   const control = document.createElement('button');
   control.type = 'button';
@@ -20,17 +13,13 @@ function button(label, run) {
 export function settingsPage({notify, failure, confirm, copy}) {
   const panel = el('settings');
   const keyDialog = el('key-dialog');
-  const account = el('model-account');
   let session = '';
   let scope;
-  let modelRead;
   let idEditing = '';
   let keys = new Map();
-  let accountPage = 1;
 
   function reset() {
     scope?.abort();
-    modelRead?.abort();
     session = '';
     keys.clear();
     el('test-key').value = '';
@@ -38,12 +27,12 @@ export function settingsPage({notify, failure, confirm, copy}) {
     el('test-output').hidden = true;
     panel.hidden = true;
     if (keyDialog.open) keyDialog.close();
-    for (const id of ['api-keys', 'models', 'model-candidates', 'model-account', 'bps-config', 'model-mappings', 'effort-mappings']) {
+    for (const id of ['api-keys', 'model-candidates', 'model-mappings', 'effort-mappings']) {
       el(id).replaceChildren();
     }
   }
 
-  async function load(key, selected) {
+  async function load(key) {
     reset();
     session = key;
     scope = new AbortController();
@@ -58,19 +47,15 @@ export function settingsPage({notify, failure, confirm, copy}) {
       if (signal.aborted) return;
       el('forwarding').checked = setup.enabled;
       renderKeys(config);
-      for (const [name, label] of Object.entries(labels)) {
-        const term = document.createElement('dt');
-        const value = document.createElement('dd');
-        term.textContent = label;
-        value.textContent = setup.configuration[name] || '—';
-        el('bps-config').append(term, value);
-      }
       for (const kind of ['model', 'effort']) {
         for (const [from, to] of Object.entries(setup[`${kind}_mappings`] ?? {})) {
           addMapping(kind, from, to);
         }
       }
-      await loadAccounts(1, selected);
+      const catalog = await managementGet('models', key, null, signal);
+      if (signal.aborted) return;
+      el('model-candidates').replaceChildren(...catalog.models.map(({id}) => new Option(id, id)));
+      if (!el('test-model').value && catalog.models.length) el('test-model').value = catalog.models[0].id;
     } catch (error) {
       if (!signal.aborted) failure(error);
     } finally {
@@ -126,71 +111,6 @@ export function settingsPage({notify, failure, confirm, copy}) {
       notify(message);
     } catch (error) {
       if (!signal.aborted) failure(error);
-    }
-  }
-
-  async function loadAccounts(page, selected) {
-    const {signal} = scope;
-    const response = await managementGet('accounts', session, new URLSearchParams({page, status: 'active'}), signal);
-    if (signal.aborted) return;
-    accountPage = response.page;
-    account.replaceChildren(new Option('选择账号', ''));
-    for (const entry of response.accounts) {
-      if (['enabled', 'disabled'].includes(entry.bps?.state)) account.add(new Option(entry.name, entry.auth_index));
-    }
-    if (selected && ![...account.options].some((option) => option.value === selected.index)) {
-      account.add(new Option(selected.name, selected.index));
-    }
-    account.value = selected?.index ?? '';
-    if (!account.value) account.selectedIndex = account.options.length > 1 ? 1 : 0;
-    el('model-prev').disabled = accountPage <= 1;
-    el('model-next').disabled = accountPage >= response.pages;
-    await loadModels(false);
-  }
-
-  async function loadModels(refresh) {
-    modelRead?.abort();
-    modelRead = new AbortController();
-    const {signal} = modelRead;
-    const index = account.value;
-    const sync = el('sync-models');
-    const output = el('model-status');
-    sync.disabled = true;
-    if (!refresh) {
-      el('models').replaceChildren();
-      el('model-candidates').replaceChildren();
-      output.textContent = index ? '正在读取模型目录…' : '请选择已授权账号。';
-    }
-    if (!index) return;
-    try {
-      const query = {auth_index: index};
-      const result = refresh ? await managementPost('models', session, query, signal) :
-        await managementGet('models', session, new URLSearchParams(query), signal);
-      if (signal.aborted) return;
-      const items = result.catalog?.models ?? [];
-      el('models').replaceChildren(...items.map((model) => {
-        const row = document.createElement('li');
-        const name = document.createElement('code');
-        name.textContent = model.id;
-        const detail = document.createElement('span');
-        detail.className = 'muted';
-        detail.textContent = [model.name !== model.id && model.name, model.efforts?.join(' / ')].filter(Boolean).join(' · ');
-        row.append(name, detail);
-        return row;
-      }));
-      el('model-candidates').replaceChildren(...items.map(({id}) => new Option(id, id)));
-      output.textContent = result.catalog
-        ? `${items.length} 个候选模型 · ${new Date(result.catalog.fetched_at).toLocaleString()}`
-        : '尚未获取模型目录。';
-      if (refresh) notify('已从原生 Codex 获取模型目录。');
-      if (!el('test-model').value && items.length > 0) el('test-model').value = items[0].id;
-    } catch (error) {
-      if (!signal.aborted) {
-        if (!refresh) output.textContent = '无法读取模型目录。';
-        failure(error);
-      }
-    } finally {
-      if (!signal.aborted) sync.disabled = false;
     }
   }
 
@@ -321,10 +241,6 @@ export function settingsPage({notify, failure, confirm, copy}) {
       send.disabled = false;
     }
   });
-  account.addEventListener('change', () => void loadModels(false));
-  el('sync-models').addEventListener('click', () => void loadModels(true));
-  el('model-prev').addEventListener('click', () => void loadAccounts(accountPage - 1).catch(failure));
-  el('model-next').addEventListener('click', () => void loadAccounts(accountPage + 1).catch(failure));
   return {load, reset};
 }
 

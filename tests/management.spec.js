@@ -168,6 +168,7 @@ test('authorization dialog supports manual callback, device code, and toast feed
   await page.getByRole('button', {name: '授权', exact: true}).click();
   const dialog = page.getByRole('dialog', {name: 'BPS 授权'});
   await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#oauth-choices button').first()).toHaveText('设备码授权');
   await dialog.getByRole('button', {name: '浏览器授权'}).click();
   await expect(dialog.getByRole('link', {name: '打开浏览器授权页面'})).toHaveAttribute('href', /auth.openai.com/);
   await dialog.getByLabel('回调 URL').fill(redirect + '?code=fixture-code&state=invalid');
@@ -188,8 +189,7 @@ test('settings route saves, copies, replaces, and removes persistent API keys', 
   await login(page);
   await page.getByRole('link', {name: '设置', exact: true}).click();
   await expect(page).toHaveURL(/settings.html$/);
-  await expect(page.getByRole('heading', {name: 'BPS 配置信息'})).toBeVisible();
-  await expect(page.getByText('wss://bps.openai.com/basispoints/api/responses')).toBeVisible();
+  await expect(page.getByRole('heading', {name: 'BPS 配置信息'})).toBeHidden();
   await expect(page.getByText('自定义 OAuth')).toHaveCount(0);
   await page.getByRole('button', {name: '添加密钥'}).click();
   const dialog = page.getByRole('dialog', {name: '添加密钥'});
@@ -215,34 +215,25 @@ test('settings route saves, copies, replaces, and removes persistent API keys', 
   await expect(page.getByText('暂无可管理的 API 密钥。')).toBeVisible();
 });
 
-test('settings displays native model candidates and persists manual mappings', async ({page}) => {
-  let refresh = false;
-  let expired = false;
-  await page.route(`**${management}/accounts?*`, (route) => route.fulfill({
-    status: 200, headers: {'x-cpa-version': '8.1.18'},
-    json: {page: 1, pages: 1, total: 1, accounts: [
-      {name: 'active.json', status: 'active', auth_index: 'fixture-index', bps: {state: 'disabled'}},
-    ]},
-  }));
+test('model catalog has a separate route and settings persists manual mappings', async ({page}) => {
   await page.route(`**${management}/models**`, (route) => {
-    if (expired) return route.fulfill({
-      status: 401, headers: {'x-cpa-version': '8.1.18'}, json: {error: 'bps_native_models_denied'},
-    });
-    refresh ||= route.request().method() === 'POST';
+    expect(route.request().method()).toBe('GET');
     return route.fulfill({
       status: 200, headers: {'x-cpa-version': '8.1.18'},
-      json: {catalog: refresh ? {fetched_at: '2026-12-08T00:00:00Z', models: [{id: 'native-fixture', efforts: ['high']}]} : null},
+      json: {models: [{id: 'native-fixture', efforts: ['high'], accounts: 2}],
+             updated_at: '2026-12-08T00:00:00Z', accounts: 2, synced_accounts: 2, total: 1, page: 1, pages: 1},
     });
   });
   await login(page);
+  await page.getByRole('link', {name: '模型与配置', exact: true}).click();
+  await expect(page).toHaveURL(/models.html$/);
+  await expect(page.getByRole('heading', {name: 'BPS 配置信息'})).toBeVisible();
+  await expect(page.getByText('wss://bps.openai.com/basispoints/api/responses')).toBeVisible();
+  await expect(page.locator('#models')).toContainText('native-fixture');
+  await expect(page.locator('#models')).toContainText('2 个账号');
+  await expect(page.getByRole('combobox', {name: '已授权账号'})).toHaveCount(0);
   await page.getByRole('link', {name: '设置', exact: true}).click();
-  await page.getByRole('button', {name: '从 Codex 获取'}).click();
-  await expect(page.locator('#models')).toContainText('native-fixture');
-  expired = true;
-  await page.getByRole('button', {name: '从 Codex 获取'}).click();
-  await expect(page.getByRole('alert')).toContainText('原生 Codex 拒绝');
-  await expect(page.getByLabel('管理密钥')).toBeHidden();
-  await expect(page.locator('#models')).toContainText('native-fixture');
+  await expect(page.locator('#model-candidates option')).toHaveAttribute('value', 'native-fixture');
   await page.getByRole('button', {name: '添加模型映射'}).click();
   await page.getByLabel('客户端模型 ID').fill('fixture-alias');
   await page.getByLabel('上游模型 ID').fill('native-fixture');
@@ -258,4 +249,43 @@ test('settings displays native model candidates and persists manual mappings', a
   await page.getByRole('button', {name: '移除', exact: true}).first().click();
   await page.getByRole('button', {name: '移除', exact: true}).first().click();
   await page.getByRole('button', {name: '保存映射'}).click();
+});
+
+test('credential cards show activity and the details drawer edits BPS routing', async ({page}) => {
+  const fixture = {time: '12:00 - 12:10', success: 7, failed: 2};
+  const native = {name: 'active.json', status: 'active', size: 92, requests: {success: 2, failed: 0}};
+  const bps = {name: 'bps-fixture.json', status: 'active', size: 170, priority: 9, weight: 19,
+               requests: {success: 7, failed: 2, recent_requests: [fixture]}};
+  const respond = (route, json) => route.fulfill({status: 200, headers: {'x-cpa-version': '8.1.18'}, json});
+  await page.route(`**${management}/accounts?*`, (route) => respond(route, {
+    page: 1, pages: 1, total: 1, bps_device_ready: true,
+    accounts: [{...native, email: 'fixture@example.invalid', auth_index: 'fixture-index', bps: {...bps, state: 'enabled'}}],
+  }));
+  await page.route(`**${management}/accounts/detail?*`, (route) => respond(route, {native, bps}));
+  await page.route(`**${management}/accounts/routing`, (route) => {
+    const patch = route.request().postDataJSON();
+    expect(patch).toEqual({auth_index: 'fixture-index', priority: -6, weight: null});
+    bps.priority = patch.priority;
+    bps.weight = patch.weight;
+    return respond(route, {priority: bps.priority, weight: bps.weight});
+  });
+  await login(page);
+  const card = page.getByRole('article');
+  await expect(card.getByRole('heading')).toHaveText('fixture@example.invalid');
+  await expect(card).toContainText('BPS 请求记录');
+  await expect(card).toContainText('成功 7');
+  await expect(card).toContainText('优先级 9');
+  await page.setViewportSize({width: 360, height: 740});
+  await card.getByRole('button', {name: '详情'}).click();
+  const dialog = page.getByRole('dialog', {name: '认证文件详情'});
+  await expect(dialog.getByRole('heading', {name: '原生 Codex'})).toBeVisible();
+  await dialog.getByText('按时间段查看').click();
+  await expect(dialog.getByRole('cell', {name: fixture.time})).toBeVisible();
+  await expect(dialog.getByLabel('权重（weight）')).toHaveValue('19');
+  await dialog.getByLabel('优先级（priority）').fill('-6');
+  await dialog.getByLabel('权重（weight）').fill('');
+  await dialog.getByRole('button', {name: '保存调度'}).click();
+  await expect(dialog.getByText('已保存 BPS 调度配置。')).toBeVisible();
+  await dialog.getByRole('button', {name: '关闭', exact: true}).click();
+  await expect(card).toContainText('优先级 -6');
 });

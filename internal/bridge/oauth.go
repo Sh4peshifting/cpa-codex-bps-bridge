@@ -346,12 +346,20 @@ func (p *Plugin) saveAuthorization(cfg *settings, state *loginState, token token
 	cred := credential{Type: provider, BoundIndex: index, Identity: expected, Token: token.Token,
 		ClientID: cfg.clientID, VerifyMode: codexManagerMode, Endpoint: cfg.websocket,
 		TokenEndpoint: cfg.tokenEndpoint, Expires: expiry, ProxyURL: currentProxy, Disabled: true}
-	if previous, err := p.credentialFor(index); err == nil && previous.Identity == expected && previous.matchesOAuth(cfg) {
-		cred.Catalog = previous.Catalog
+	previous, err := p.storedCredential(index)
+	switch {
+	case err == nil:
+		cred.Priority, cred.Weight = previous.Priority, previous.Weight
+		if previous.Identity == expected && previous.matchesOAuth(cfg) {
+			cred.Catalog = previous.Catalog
+		}
+	case !errors.Is(err, errBindingMissing):
+		return managementError(503, "bps_credential_save_failed")
 	}
 	if p.writeCredential(cred) != nil {
 		return managementError(503, "bps_credential_save_failed")
 	}
+	p.wakeCatalogSync()
 	return managementJSON(200, map[string]any{"status": "bound", "expires_at": expiry, "enabled": false})
 }
 

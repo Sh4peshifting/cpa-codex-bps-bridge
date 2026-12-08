@@ -213,6 +213,9 @@ def verify_plugin(base, key, app_key, auths, handled, version):
     assert status == 200 and b"Codex" in body
     assert "frame-ancestors 'self'" in headers["Content-Security-Policy"]
     assert request(base, RESOURCE.replace("index.html", "settings.html"))[0] == 200
+    assert request(base, RESOURCE.replace("index.html", "models.html"))[0] == 200
+    assert request(base, MANAGEMENT + "/accounts/detail?auth_index=private")[0] == 401
+    assert request(base, MANAGEMENT + "/accounts/routing", method="POST")[0] == 401
     assert request(base, RESOURCE + "/accounts")[0] == 404
     path = MANAGEMENT + "/accounts"
     status, page, _ = request(base, path, key=key)
@@ -424,10 +427,21 @@ def verify_bps_oauth(base, management_key, app_key, upstream_frames, mismatch, t
         assert auth("browser/finish", selected, login=login["state"], callback_url=redirect)[0] == 200
         assert auth("browser/finish", selected, login=login["state"], callback_url=redirect)[0] == 404
 
-    def sync_models(selected):
-        status, candidates, _ = request(base, MANAGEMENT + "/models", key=management_key,
-                                        method="POST", body={"auth_index": selected})
-        assert status == 200 and candidates["catalog"]["models"][0]["id"] == "fixture", (status, candidates)
+    def wait_for_automatic_models(selected):
+        def available():
+            status, candidates, _ = request(base, MANAGEMENT + "/models?auth_index=" + selected, key=management_key)
+            assert status == 200 and candidates["catalog"], (status, candidates)
+            assert candidates["catalog"]["models"][0]["id"] == "fixture", candidates
+        eventually(available)
+
+    def details(selected):
+        status, result, _ = request(base, MANAGEMENT + "/accounts/detail?auth_index=" + selected, key=management_key)
+        assert status == 200 and "access_token" not in json.dumps(result), (status, result)
+        return result
+
+    def routing(**fields):
+        return request(base, MANAGEMENT + "/accounts/routing", key=management_key,
+                       method="POST", body={"auth_index": index, **fields})
 
     status, login, _ = auth("start")
     assert status == 200 and login["user_code"] == "TEST-CODE", (status, login)
@@ -442,7 +456,26 @@ def verify_bps_oauth(base, management_key, app_key, upstream_frames, mismatch, t
     status, result, _ = auth("poll", login=login["login"])
     assert status == 200 and result["status"] == "bound" and not result["enabled"], (status, result)
     browser_auth(index)
-    sync_models(index)
+    wait_for_automatic_models(index)
+    status, combined, _ = request(base, MANAGEMENT + "/models", key=management_key)
+    assert status == 200 and combined["models"][0]["accounts"] == 1 and combined["synced_accounts"] == 1, combined
+    assert routing(priority=3, weight=1_000_001)[0] == 400
+    [bps_file] = auths.glob("cpa-bps-*.json")
+    old_doc = json.loads(bps_file.read_text(encoding="utf-8"))
+    bps_file.write_text(json.dumps({**old_doc, "priority": "9", "weight": 23}), encoding="utf-8")
+    assert details(index)["bps"]["priority"] == 9 and details(index)["bps"]["weight"] == 23
+    assert auth("toggle", enabled=False)[0] == 200
+    persisted = json.loads(bps_file.read_text(encoding="utf-8"))
+    assert persisted["priority"] == "9" and persisted["weight"] == 23
+    assert routing(priority=-4, weight=13)[1] == {"priority": -4, "weight": 13}
+
+    def routing_loaded():
+        status, files, _ = request(base, "/v8/management/credentials", key=management_key)
+        current = next(item for item in files["files"] if item["name"] == bps_file.name)
+        assert status == 200 and (current.get("priority"), current.get("weight")) == (-4, 13), current
+    eventually(routing_loaded)
+    assert routing(priority=None)[1] == {"priority": None, "weight": 13}
+    assert "priority" not in json.loads(bps_file.read_text(encoding="utf-8"))
     assert "bps-models" not in request(base, MANAGEMENT + "/config", key=management_key)[1]
     text = {"model": "fixture", "input": "synthetic prompt", "stream": True}
     assert request(base, "/v1/responses", key=bps_key, method="POST", body=text)[0] == 503
@@ -451,10 +484,21 @@ def verify_bps_oauth(base, management_key, app_key, upstream_frames, mismatch, t
         status, result, _ = auth("toggle", enabled=True)
         assert status == 200, (status, result)
     eventually(enabled)
+    assert details(index)["bps"]["weight"] == 13
+    assert auth("toggle", enabled=False)[0] == 200
+    eventually(enabled)
+    assert details(index)["bps"]["weight"] == 13
     def bps_response():
         status, body, _ = request(base, "/v1/responses", key=bps_key, method="POST", body=text)
         assert status == 200 and b"bps-stream-fixture" in body and b"response.completed" in body, (status, body)
     eventually(bps_response)
+
+    def request_recorded():
+        detail = details(index)
+        records = detail["bps"]["requests"]
+        assert records["success"] >= 1 and any(item["success"] > 0 for item in records["recent_requests"]), records
+        assert detail["native"]["name"] == "active.json"
+    eventually(request_recorded)
     status, catalog, _ = request(base, "/v1/models", key=bps_key)
     assert status == 200 and [m["id"] for m in catalog["data"]] == ["fixture"], (status, catalog)
     status, catalog, _ = request(base, "/v1/models", key=app_key)
@@ -519,7 +563,7 @@ def verify_bps_oauth(base, management_key, app_key, upstream_frames, mismatch, t
 
     selected_identity.update(SECOND_IDENTITY)
     browser_auth(second)
-    sync_models(second)
+    wait_for_automatic_models(second)
     assert auth("toggle", second, enabled=True)[0] == 200
     assert auth("toggle", second, enabled=False)[0] == 200
 

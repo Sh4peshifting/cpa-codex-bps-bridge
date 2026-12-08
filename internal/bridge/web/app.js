@@ -1,5 +1,7 @@
 import {authStorageKey, signedInKey, rememberedKey, managementGet, managementPost} from './session.js';
 import {settingsPage} from './setup.js';
+import {accountCard, accountDetails} from './accounts.js';
+import {catalogPage} from './catalog.js';
 
 const byID = (id) => document.getElementById(id);
 const login = byID('login');
@@ -11,9 +13,6 @@ const keyInput = byID('key');
 const submitLogin = byID('login-form').querySelector('button');
 const rows = byID('rows');
 const oauth = byID('oauth-dialog');
-const knownStatus = new Map([
-  ['active', '可用'], ['disabled', '已停用'], ['unavailable', '不可用'], ['unknown', '未知'],
-]);
 const errors = new Map([
   ['access', '管理请求被访问层拦截。请先恢复 Cloudflare Access 会话，再打开插件。'],
   ['key', 'CPA 拒绝了管理请求。请检查管理密钥和远程管理设置。'],
@@ -39,7 +38,10 @@ const errors = new Map([
   ['bps_browser_callback_invalid', '回调 URL、授权状态或授权码有误。请核对完整地址。'],
   ['bps_native_models_denied', '原生 Codex 拒绝了模型目录请求。请检查账号登录状态或稍后重试。'],
   ['bps_native_models_unavailable', '暂时无法获取原生 Codex 模型目录。'],
-  ['bps_native_models_required', '请先从原生 Codex 获取该账号的模型目录。'],
+  ['bps_native_models_required', '账号模型目录正在自动同步，请稍后启用。'],
+  ['bps_account_missing', '这个 Codex 认证文件已不存在。'],
+  ['bps_binding_unavailable', '暂时无法读取独立 BPS 认证。'],
+  ['bps_invalid_routing_fields', '优先级或权重超出范围。'],
   ['bps_binding_missing', '请先为该账号完成 BPS 授权。'],
   ['too_many_pending_authorizations', '待确认的授权过多，请稍后重试。'],
   ['bps_authorization_configuration_changed', '授权期间配置发生变化，请重新开始。'],
@@ -53,6 +55,12 @@ let filters = {search: '', status: ''};
 let pending;
 let flow;
 const settings = settingsPage({notify, failure, confirm, copy});
+const catalog = catalogPage(failure);
+const details = accountDetails({failure, notify, onUpdate: () => loadPage(page)});
+const cardActions = {
+  details: (entry) => void details.open(entry, sessionKey),
+  authorize: openOAuth, confirm, change: changeBinding,
+};
 
 function readPanelKey() {
   try {
@@ -118,6 +126,8 @@ function signedOut() {
   clearBinding(false);
   sessionKey = '';
   settings.reset();
+  catalog.reset();
+  details.close();
   list.hidden = true;
   list.removeAttribute('aria-busy');
   byID('navigation').hidden = true;
@@ -136,25 +146,29 @@ function failure(error, loginRequest = false) {
   notify(errors.get(code) ?? '无法完成管理请求。请检查连接后重试。', true);
 }
 
-function displayPage(selected) {
+function displayPage() {
   if (!sessionKey) return;
-  const showSettings = window.location.pathname.endsWith('/settings.html');
-  byID('accounts-link').setAttribute('aria-current', showSettings ? 'false' : 'page');
+  const path = window.location.pathname;
+  const showSettings = path.endsWith('/settings.html');
+  const showCatalog = path.endsWith('/models.html');
+  const showAccounts = !showSettings && !showCatalog;
+  byID('accounts-link').setAttribute('aria-current', showAccounts ? 'page' : 'false');
   byID('settings-link').setAttribute('aria-current', showSettings ? 'page' : 'false');
+  byID('catalog-link').setAttribute('aria-current', showCatalog ? 'page' : 'false');
   document.querySelector('main').scrollTop = 0;
-  list.hidden = showSettings;
-  if (showSettings) {
-    pending?.abort();
-    void settings.load(sessionKey, selected);
-  } else {
-    settings.reset();
-    void loadPage(page);
-  }
+  details.close();
+  list.hidden = !showAccounts;
+  if (!showAccounts) pending?.abort();
+  if (showSettings) void settings.load(sessionKey);
+  else settings.reset();
+  if (showCatalog) void catalog.open(sessionKey);
+  else catalog.reset();
+  if (showAccounts) void loadPage(page);
 }
 
-function navigate(link, selected) {
+function navigate(link) {
   if (window.location.href !== link.href) history.pushState(null, '', link.href);
-  displayPage(selected);
+  displayPage();
 }
 
 async function connect(key) {
@@ -195,8 +209,9 @@ async function loadPage(requestedPage) {
       throw new Error('unexpected_response');
     }
     page = data.page;
-    rows.replaceChildren(...data.accounts.map((entry) => accountCard(entry, data)));
+    rows.replaceChildren(...data.accounts.map((entry) => accountCard(entry, data, cardActions)));
     byID('empty').hidden = data.total !== 0;
+    byID('auth-file-total').textContent = `${data.total} 个认证文件`;
     byID('page-summary').textContent = `共 ${data.total} 项 · 第 ${page} / ${data.pages} 页`;
     previous.disabled = page <= 1;
     next.disabled = page >= data.pages;
@@ -207,66 +222,12 @@ async function loadPage(requestedPage) {
   }
 }
 
-const bindingLabels = {
-  unbound: '未授权', disabled: '已授权，未启用', enabled: '已启用',
-  expired: '需重新授权', unavailable: '授权状态不可用', upstream_changed: '转发地址已变更，需重新授权',
-};
-
-function control(label, run, hint) {
+function control(label, run) {
   const button = document.createElement('button');
   button.type = 'button';
   button.textContent = label;
-  if (hint) button.title = hint;
   button.addEventListener('click', run);
   return button;
-}
-
-function badge(text, state) {
-  const label = document.createElement('span');
-  label.className = 'badge';
-  label.dataset.state = state;
-  label.textContent = text;
-  return label;
-}
-
-function accountCard(entry, data) {
-  const card = document.createElement('article');
-  card.className = 'auth-card';
-  const tags = document.createElement('div');
-  tags.className = 'actions';
-  const provider = badge('Codex', 'brand');
-  tags.append(provider, badge(knownStatus.get(entry.status) ?? '未知', entry.status));
-  const filename = document.createElement('h3');
-  filename.textContent = entry.name;
-  const state = entry.bps?.state ?? 'unavailable';
-  const binding = badge(`BPS · ${bindingLabels[state] ?? bindingLabels.unavailable}`, state);
-  const actions = document.createElement('div');
-  actions.className = 'actions auth-actions';
-  card.append(tags, filename, binding, actions);
-  if (entry.bps?.expires_at) {
-    const expiry = new Date(entry.bps.expires_at);
-    if (!Number.isNaN(expiry.valueOf())) binding.title = `凭据有效期至 ${expiry.toLocaleString()}`;
-  }
-  if (!entry.auth_index) return card;
-  const auth_index = entry.auth_index;
-  if (entry.status !== 'disabled' && (data.bps_device_ready || data.bps_browser_ready)) {
-    actions.append(control(state === 'unbound' ? '授权' : '重新授权', () => openOAuth(entry, data),
-      '为同一账号绑定 BPS 凭据。'));
-  }
-  if (state === 'enabled' || state === 'disabled' && entry.status === 'active') {
-    const enabled = state === 'disabled';
-    actions.append(control(enabled ? '启用' : '停用',
-      () => void changeBinding('toggle', {auth_index, enabled}, enabled ? '已启用 BPS 账号。' : '已停用 BPS 账号。'),
-      '只影响通过 BPS 转发发起的请求。'));
-    actions.append(control('模型', () => navigate(byID('settings-link'), {index: auth_index, name: entry.name}),
-      '查看或同步这个账号的模型目录。'));
-  }
-  if (state !== 'unbound' && state !== 'unavailable') {
-    actions.append(control('解绑', async () => {
-      if (await confirm('清除该账号的 BPS 授权？')) await changeBinding('unbind', {auth_index}, '已解绑 BPS 账号。');
-    }, '清除保存的 BPS 凭据。'));
-  }
-  return card;
 }
 
 async function changeBinding(action, body, message) {
@@ -455,7 +416,7 @@ byID('callback-form').addEventListener('submit', async (event) => {
 byID('refresh').addEventListener('click', () => void loadPage(page));
 previous.addEventListener('click', () => void loadPage(page - 1));
 next.addEventListener('click', () => void loadPage(page + 1));
-for (const link of [byID('accounts-link'), byID('settings-link')]) {
+for (const link of [byID('accounts-link'), byID('settings-link'), byID('catalog-link')]) {
   link.addEventListener('click', (event) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();

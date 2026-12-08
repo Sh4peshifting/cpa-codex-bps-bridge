@@ -25,10 +25,11 @@
     <nav id="navigation" class="page-nav" aria-label="BPS 插件" hidden>
       <a id="accounts-link" href="./index.html">认证文件</a>
       <a id="settings-link" href="./settings.html">设置</a>
+      <a id="catalog-link" href="./models.html">模型与配置</a>
     </nav>
     <section id="diagnostics" class="workspace" aria-labelledby="accounts-title" hidden>
       <header class="section-header">
-        <h2 id="accounts-title">Codex 认证文件</h2>
+        <div><h2 id="accounts-title">Codex 认证文件</h2><span id="auth-file-total" class="muted"></span></div>
         <button id="refresh" type="button">刷新</button>
       </header>
       <form id="search-form" method="post" class="filters">
@@ -73,21 +74,6 @@
           <input id="forwarding" type="checkbox">启用 BPS 转发
         </label>
       </section>
-      <section class="card" aria-labelledby="models-title">
-        <header class="section-header">
-          <h2 id="models-title">模型目录</h2>
-          <button id="sync-models" type="button" disabled>从 Codex 获取</button>
-        </header>
-        <p class="muted">原生 Codex 模型仅作为候选。BPS 的实际可用范围以上游响应为准。</p>
-        <div class="section-header model-picker">
-          <label for="model-account">已授权账号</label>
-          <select id="model-account"></select>
-          <button id="model-prev" type="button" aria-label="上一页账号">上一页</button>
-          <button id="model-next" type="button" aria-label="下一页账号">下一页</button>
-        </div>
-        <p id="model-status" class="muted" role="status"></p>
-        <ul id="models" class="models"></ul>
-      </section>
       <section class="card" aria-labelledby="mappings-title">
         <h2 id="mappings-title">模型 / 思考强度映射</h2>
         <form id="mapping-form" method="post">
@@ -117,6 +103,26 @@
         </form>
         <pre id="test-output" hidden></pre>
       </section>
+    </section>
+    <section id="catalog" aria-label="模型与配置" hidden>
+      <section class="card" aria-labelledby="models-title">
+        <header class="section-header">
+          <h2 id="models-title">模型目录</h2>
+          <span id="model-updated" class="muted"></span>
+        </header>
+        <p class="muted">自动汇总已授权账号的原生 Codex 候选。实际可用范围以 BPS 上游响应为准。</p>
+        <form id="model-search" class="catalog-search" method="post">
+          <label for="model-query">搜索模型</label>
+          <input id="model-query" type="search" maxlength="200" placeholder="模型 ID 或显示名称">
+          <button type="submit">查询</button>
+        </form>
+        <p id="model-status" class="muted" role="status"></p>
+        <ul id="models" class="models"></ul>
+        <nav id="model-pagination" class="pagination" aria-label="模型目录分页" hidden>
+          <span id="model-page-summary"></span>
+          <div><button id="model-prev" type="button">上一页</button><button id="model-next" type="button">下一页</button></div>
+        </nav>
+      </section>
       <section class="card" aria-labelledby="bps-config-title">
         <h2 id="bps-config-title">BPS 配置信息</h2>
         <dl id="bps-config"></dl>
@@ -130,8 +136,8 @@
       <button id="cancel-binding" type="button">关闭</button>
     </header>
     <div id="oauth-choices" class="actions">
-      <button id="choose-browser" class="primary" type="button">浏览器授权</button>
-      <button id="choose-device" type="button">设备码授权</button>
+      <button id="choose-device" class="primary" type="button">设备码授权</button>
+      <button id="choose-browser" type="button">浏览器授权</button>
     </div>
     <p id="oauth-progress" role="status" class="muted" hidden></p>
     <section id="device-flow" hidden>
@@ -152,6 +158,39 @@
         <button class="primary" type="submit">提交回调</button>
       </form>
     </section>
+  </dialog>
+  <dialog id="account-detail-dialog" class="detail-dialog" aria-labelledby="account-detail-title">
+    <div class="toasts"></div>
+    <header class="section-header dialog-header">
+      <div><h2 id="account-detail-title">认证文件详情</h2><p id="account-detail-name" class="muted"></p></div>
+      <button id="close-account-detail" type="button">关闭</button>
+    </header>
+    <p id="account-detail-loading" class="muted" role="status" hidden>正在读取认证文件…</p>
+    <div id="account-detail-content" hidden>
+      <section class="detail-section" aria-labelledby="native-detail-title">
+        <h3 id="native-detail-title">原生 Codex</h3>
+        <dl id="native-detail-fields" class="detail-fields"></dl>
+        <div id="native-detail-requests"></div>
+      </section>
+      <section id="bps-detail-section" class="detail-section" aria-labelledby="bps-detail-title" hidden>
+        <h3 id="bps-detail-title">BPS 认证</h3>
+        <dl id="bps-detail-fields" class="detail-fields"></dl>
+        <div id="bps-detail-requests"></div>
+        <form id="routing-form" method="post" autocomplete="off">
+          <fieldset>
+            <legend>BPS 调度</legend>
+            <div class="routing-fields">
+              <div><label for="credential-priority">优先级（priority）</label>
+                <input id="credential-priority" type="text" inputmode="numeric" placeholder="默认 0" maxlength="17" aria-describedby="routing-help"></div>
+              <div><label for="credential-weight">权重（weight）</label>
+                <input id="credential-weight" type="text" inputmode="numeric" placeholder="默认 1" maxlength="17" aria-describedby="routing-help"></div>
+            </div>
+            <p id="routing-help" class="muted">优先级越大越优先。加权轮询时，权重决定同级账号的分配比例，非正值不参与加权调度。留空恢复默认。</p>
+            <button class="primary" type="submit">保存调度</button>
+          </fieldset>
+        </form>
+      </section>
+    </div>
   </dialog>
   <dialog id="key-dialog" aria-labelledby="key-dialog-title">
     <div class="toasts"></div>

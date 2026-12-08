@@ -125,10 +125,10 @@ func TestManagementDispatch(t *testing.T) {
 	req.Query.Set("page", "99")
 	res = p.manage(req)
 	page = decode[accountPage](t, res.Body)
-	if page.Page != 2 || len(page.Accounts) != 1 || page.Accounts[0].Name != "z<&>.json" {
+	if page.Page != 2 || len(page.Accounts) != 1 || page.Accounts[0].Name != "z<&>.json" || page.Accounts[0].Email != "hidden@example.invalid" {
 		t.Fatalf("clamped page: %+v", page)
 	}
-	for _, needle := range []string{"internal-id", "hidden@", "/hidden/", "private detail"} {
+	for _, needle := range []string{"internal-id", "/hidden/", "private detail"} {
 		if strings.Contains(string(res.Body), needle) {
 			t.Errorf("response includes %q", needle)
 		}

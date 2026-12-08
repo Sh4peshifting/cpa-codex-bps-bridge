@@ -17,15 +17,22 @@ import (
 )
 
 type account struct {
-	Name      string      `json:"name"`
-	Status    string      `json:"status"`
-	AuthIndex string      `json:"auth_index,omitempty"`
-	BPS       *accountBPS `json:"bps,omitempty"`
+	Name      string        `json:"name"`
+	Status    string        `json:"status"`
+	AuthIndex string        `json:"auth_index,omitempty"`
+	BPS       *accountBPS   `json:"bps,omitempty"`
+	Email     string        `json:"email,omitempty"`
+	Size      int64         `json:"size"`
+	Modified  time.Time     `json:"modified_at,omitzero"`
+	Requests  requestCounts `json:"requests"`
 }
 
 type accountBPS struct {
-	State   string     `json:"state"`
-	Expires *time.Time `json:"expires_at,omitempty"`
+	State    string         `json:"state"`
+	Expires  *time.Time     `json:"expires_at,omitempty"`
+	Priority *int64         `json:"priority,omitempty"`
+	Weight   *int64         `json:"weight,omitempty"`
+	Requests *requestCounts `json:"requests,omitempty"`
 }
 
 type accountPage struct {
@@ -54,6 +61,8 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 			return generateSetupKey()
 		case management + "/models":
 			return p.refreshModels(req.Body)
+		case management + "/accounts/routing":
+			return p.updateRouting(req.Body)
 		}
 	}
 	if req.Method == http.MethodPost && strings.HasPrefix(req.Path, management+"/bps/") {
@@ -67,7 +76,12 @@ func (p *Plugin) manage(req pluginapi.ManagementRequest) pluginapi.ManagementRes
 	}
 	switch req.Path {
 	case management + "/models":
-		return p.cachedModels(req.Query.Get("auth_index"))
+		if index := req.Query.Get("auth_index"); index != "" {
+			return p.cachedModels(index)
+		}
+		return p.catalogPage(req.Query)
+	case management + "/accounts/detail":
+		return p.accountDetails(req.Query.Get("auth_index"))
 	case management + "/setup":
 		return p.setup()
 	case management + "/status":
@@ -174,7 +188,7 @@ func paginate(entries []pluginapi.HostAuthFileEntry, q pageQuery) accountPage {
 	}
 	var rows []row
 	for _, entry := range entries {
-		if entry.RuntimeOnly || entry.Source != "file" || !strings.EqualFold(entry.Provider, "codex") {
+		if !isCodexFile(entry) {
 			continue
 		}
 		status := fileStatus(entry)
@@ -182,7 +196,7 @@ func paginate(entries []pluginapi.HostAuthFileEntry, q pageQuery) accountPage {
 		if (q.status != "" && status != q.status) || !strings.Contains(sortName, q.search) {
 			continue
 		}
-		rows = append(rows, row{account{Name: entry.Name, Status: status, AuthIndex: entry.AuthIndex}, entry.ID, sortName})
+		rows = append(rows, row{account{Name: entry.Name, Status: status, AuthIndex: entry.AuthIndex, Email: entry.Email, Size: entry.Size, Modified: entry.ModTime, Requests: requestHistory(entry)}, entry.ID, sortName})
 	}
 	slices.SortFunc(rows, func(a, b row) int {
 		return cmp.Or(cmp.Compare(a.sortName, b.sortName), cmp.Compare(a.Name, b.Name),
@@ -204,21 +218,16 @@ func paginate(entries []pluginapi.HostAuthFileEntry, q pageQuery) accountPage {
 }
 
 func (p *Plugin) populateBPS(cfg *settings, entries []pluginapi.HostAuthFileEntry, page *accountPage) {
-	files := make(map[string]string)
-	for _, entry := range entries {
-		if entry.Provider == provider && entry.Source == "file" && !entry.RuntimeOnly {
-			files[entry.Name] = entry.AuthIndex
-		}
-	}
+	files := bpsFileIndex(entries)
 	for i := range page.Accounts {
 		account := &page.Accounts[i]
 		info := &accountBPS{State: "unbound"}
 		account.BPS = info
-		index := files[credentialFilename(account.AuthIndex)]
-		if index == "" {
+		entry, found := files[credentialFilename(account.AuthIndex)]
+		if !found {
 			continue
 		}
-		cred, err := p.credentialByIndex(index, account.AuthIndex)
+		cred, err := p.credentialByIndex(entry.AuthIndex, account.AuthIndex)
 		if err != nil {
 			if !errors.Is(err, errBindingMissing) {
 				info.State = "unavailable"
@@ -226,6 +235,9 @@ func (p *Plugin) populateBPS(cfg *settings, entries []pluginapi.HostAuthFileEntr
 			continue
 		}
 		info.Expires = &cred.Expires
+		info.Priority, info.Weight = routingValue(cred.Priority), routingValue(cred.Weight)
+		requests := requestHistory(entry)
+		info.Requests = &requests
 		switch {
 		case !cred.Expires.After(time.Now()) || !cred.matchesOAuth(cfg):
 			info.State = "expired"
