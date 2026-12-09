@@ -60,7 +60,7 @@ async function managementRequest(endpoint, key, query, signal, body, method = 'G
       (!fromCPA && (response.status === 401 || response.status === 403))) {
     throw new Error('access');
   }
-  if (response.status === 401 || response.status === 403 && !type.includes('application/json')) throw new Error('key');
+  if ((response.status === 401 || response.status === 403) && !type.includes('application/json')) throw new Error('key');
   if (response.status === 404 && !type.includes('application/json') || response.headers.get('x-cpa-support-plugin') === '0') {
     throw new Error('plugin');
   }
@@ -73,7 +73,7 @@ async function managementRequest(endpoint, key, query, signal, body, method = 'G
       error.detail = typeof result.detail === 'string' ? result.detail : '';
       throw error;
     }
-    if (response.status === 403) throw new Error('key');
+    if (response.status === 401 || response.status === 403) throw new Error('key');
     if (response.status === 404) throw new Error('plugin');
     throw new Error('management');
   }

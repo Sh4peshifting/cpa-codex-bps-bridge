@@ -3,31 +3,35 @@
 import base64
 import contextlib
 import hashlib
-import html
 import http.server
 import json
 from pathlib import Path
 import secrets
+import selectors
+import socket
 import ssl
 import struct
 import subprocess
 import threading
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 IDENTITY = {"account_id": "account-fixture", "workspace_id": "workspace-fixture",
             "user_id": "user-fixture"}
-CLIENT_ID = "client-fixture"
-AUDIENCE = "audience-fixture"
+SECOND_IDENTITY = {"account_id": "account-second", "workspace_id": "workspace-second", "user_id": "user-second"}
+CLIENT_ID = "app_fnr0pYvVwwFDocDumLG3H2Bp"
+DEVICE_REDIRECT = "https://auth.openai.com/basispoints/deviceauth/callback"
+BROWSER_REDIRECT = "https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback"
+NATIVE_ACCESS = "fixture-native-codex-access"
 
 
 def base64url(value):
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
 
-def codex_id_token():
-    claims = {"https://api.openai.com/auth": {"chatgpt_account_id": IDENTITY["account_id"],
-              "chatgpt_user_id": IDENTITY["user_id"], "workspace_id": IDENTITY["workspace_id"]}}
+def codex_id_token(identity=IDENTITY):
+    claims = {"https://api.openai.com/auth": {"chatgpt_account_id": identity["account_id"],
+              "chatgpt_user_id": identity["user_id"], "workspace_id": identity["workspace_id"]}}
     data = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
     return f"fixture.{data}.fixture"
 
@@ -54,14 +58,14 @@ def send_frame(writer, value):
 
 
 @contextlib.contextmanager
-def mock_bps(directory, *, signed=False, reference=False):
+def mock_bps(directory):
     directory = Path(directory)
     tls_cert = directory / "bps-test.crt"
     tls_key = directory / "bps-test.key"
     tls_config = directory / "openssl.cnf"
     tls_config.write_text(
         "[req]\ndistinguished_name=dn\nx509_extensions=local\nprompt=no\n"
-        "[dn]\nCN=127.0.0.1\n[local]\nsubjectAltName=IP:127.0.0.1\n"
+        "[dn]\nCN=127.0.0.1\n[local]\nsubjectAltName=DNS:auth.openai.com,DNS:bps.openai.com,DNS:chatgpt.com\n"
         "basicConstraints=critical,CA:true\n",
         encoding="utf-8",
     )
@@ -70,44 +74,24 @@ def mock_bps(directory, *, signed=False, reference=False):
         "-config", str(tls_config),
         "-keyout", str(tls_key), "-out", str(tls_cert),
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    token, device_code = secrets.token_urlsafe(32), secrets.token_urlsafe(16)
+    device_code = secrets.token_urlsafe(16)
     requests = []
     mismatch = threading.Event()
     canceled = threading.Event()
-    approved = threading.Event()
-    rate_limited = threading.Event()
-    exchange_limited = threading.Event()
     handshakes = 0
-    browser_grants = {}
     verifier = secrets.token_urlsafe(48)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    challenge = base64url(hashlib.sha256(verifier.encode()).digest())
     grant = secrets.token_urlsafe(24)
-    browser_oauth = signed or reference
-    accepted_tokens = set() if browser_oauth else {token}
-    failures = iter(("signature", "audience", "expired", "account") if signed else ())
-    if signed:
-        other_key = directory / "untrusted-test.key"
-        subprocess.run(["openssl", "genrsa", "-out", str(other_key), "2048"],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        raw_modulus = subprocess.check_output(["openssl", "rsa", "-in", str(tls_key), "-noout", "-modulus"])
-        modulus = base64url(bytes.fromhex(raw_modulus.decode().strip().split("=")[1]))
+    accepted_tokens = {}
+    selected_identity = dict(IDENTITY)
+    accounts = {item["account_id"]: item for item in (IDENTITY, SECOND_IDENTITY)}
 
-    def access_token(issuer):
-        if not browser_oauth:
-            return token
-        fault = next(failures, "")
-        auth = {"chatgpt_account_id": IDENTITY["account_id"], "chatgpt_user_id": IDENTITY["user_id"],
-                "workspace_id": "wrong-workspace" if fault == "account" else IDENTITY["workspace_id"]}
-        claims = {"iss": issuer, "client_id": CLIENT_ID, "sub": IDENTITY["user_id"],
-                  "aud": ["wrong-audience" if fault == "audience" else AUDIENCE],
-                  "exp": int(time.time()) + (-60 if fault == "expired" else 180), "https://api.openai.com/auth": auth}
-        header = {"alg": "RS256", "kid": "test-signing-key"}
-        data = ".".join(base64url(json.dumps(part).encode()) for part in (header, claims))
-        signature = base64url(subprocess.check_output(["openssl", "dgst", "-sha256", "-sign",
-                    str(other_key if fault == "signature" else tls_key)], input=data.encode())) if signed else "fixture"
-        jwt = f"{data}.{signature}"
-        if not fault:
-            accepted_tokens.add(jwt)
+    def access_token():
+        auth = {"chatgpt_account_id": selected_identity["account_id"], "chatgpt_user_id": selected_identity["user_id"],
+                "workspace_id": "wrong-workspace" if mismatch.is_set() else selected_identity["workspace_id"]}
+        claims = {"client_id": CLIENT_ID, "exp": int(time.time()) + 180, "https://api.openai.com/auth": auth}
+        jwt = f"fixture.{base64url(json.dumps(claims).encode())}.fixture"
+        accepted_tokens["Bearer " + jwt] = selected_identity["account_id"]
         return jwt
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -118,66 +102,26 @@ def mock_bps(directory, *, signed=False, reference=False):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"])).decode()
-            if browser_oauth and self.path == "/verify":
-                assert parse_qs(body) == {"code": ["TEST-CODE"]}
-                approved.set()
-                self.send_html("<p>Test account authorized</p>")
-                return
-            if self.path in ("/device", "/poll"):
-                fields = json.loads(body)
-                assert fields["client_id"] == CLIENT_ID
-                if self.path == "/device":
-                    assert fields == {"client_id": CLIENT_ID}
-                    approved.clear()
-                    obj = {"device_auth_id": device_code, "user_code": "TEST-CODE", "interval": "1"}
-                    if browser_oauth:
-                        obj["usercode"] = obj.pop("user_code")
+            if self.path == "/api/accounts/deviceauth/usercode":
+                assert json.loads(body) == {"client_id": CLIENT_ID}
+                self.send_json({"device_auth_id": device_code, "usercode": "TEST-CODE", "interval": "1"})
+            elif self.path == "/api/accounts/deviceauth/token":
+                assert json.loads(body) == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
+                self.send_json({"authorization_code": grant, "code_verifier": verifier, "code_challenge": challenge})
+            elif self.path == "/oauth/token?unified=true":
+                form = parse_qs(body)
+                assert form["grant_type"] == ["authorization_code"] and form["client_id"] == [CLIENT_ID]
+                if form["redirect_uri"] == [DEVICE_REDIRECT]:
+                    assert form["code"] == [grant] and form["code_verifier"] == [verifier]
                 else:
-                    assert fields == {"client_id": CLIENT_ID, "device_auth_id": device_code, "user_code": "TEST-CODE"}
-                    if browser_oauth and not approved.is_set():
-                        self.send_json({"error": {"error_code": "deviceauth_authorization_pending"}}, 403)
-                        return
-                    if signed and not rate_limited.is_set():
-                        rate_limited.set()
-                        self.send_payload(b"", "text/plain", 429)
-                        return
-                    obj = {"authorization_code": grant, "code_verifier": verifier, "code_challenge": challenge}
-                self.send_json(obj)
-                return
-            form = parse_qs(body)
-            assert form.get("client_id") == [CLIENT_ID]
-            if self.path == "/token?unified=true":
-                assert form == {"grant_type": ["authorization_code"], "code": [grant],
-                                "client_id": [CLIENT_ID], "code_verifier": [verifier],
-                                "redirect_uri": [f"https://127.0.0.1:{self.server.server_port}/callback"]}
-                if signed and not exchange_limited.is_set():
-                    exchange_limited.set()
-                    self.send_json({"error_code": "slow_down"}, 429)
-                    return
-                issuer = f"https://127.0.0.1:{self.server.server_port}"
-                obj = {"access_token": access_token(issuer), "token_type": "Bearer", "expires_in": 60}
-            elif self.path == "/introspect":
-                assert form == {"client_id": [CLIENT_ID], "token": [token]}
-                identity = {**IDENTITY, "workspace_id": "other"} if mismatch.is_set() else IDENTITY
-                obj = {"active": True, "client_id": CLIENT_ID, "aud": [AUDIENCE],
-                       "sub": "issuer-fixture", "exp": int(time.time()) + 60, **identity}
-            elif self.path == "/browser-token":
-                assert set(form) == {"grant_type", "client_id", "redirect_uri", "code", "code_verifier"}
-                assert form["grant_type"] == ["authorization_code"]
-                redirect, expected = browser_grants.pop(form["code"][0])
-                assert form["redirect_uri"] == [redirect]
-                assert base64url(hashlib.sha256(form["code_verifier"][0].encode()).digest()) == expected
-                obj = {"access_token": token, "token_type": "Bearer", "expires_in": 60}
+                    assert form["redirect_uri"] == [BROWSER_REDIRECT] and form["code"] == ["browser-fixture-code"]
+                    assert 43 <= len(form["code_verifier"][0]) <= 128
+                self.send_json({"access_token": access_token(), "token_type": "Bearer", "expires_in": 180})
             else:
                 self.send_error(404)
-                return
-            self.send_json(obj)
 
         def send_json(self, obj, status=200):
             self.send_payload(json.dumps(obj).encode(), "application/json", status)
-
-        def send_html(self, html):
-            self.send_payload(f"<!doctype html><title>BPS Test Authorization</title>{html}".encode(), "text/html", 200)
 
         def send_payload(self, data, content_type, status):
             self.send_response(status)
@@ -188,46 +132,22 @@ def mock_bps(directory, *, signed=False, reference=False):
 
         def do_GET(self):
             nonlocal handshakes
-            if urlsplit(self.path).path == "/authorize":
-                query = parse_qs(urlsplit(self.path).query)
-                if query.get("confirm") == ["yes"]:
-                    query.pop("confirm")
-                    redirect = query["redirect_uri"][0]
-                    grant = secrets.token_urlsafe(24)
-                    browser_grants[grant] = (redirect, query["code_challenge"][0])
-                    self.send_response(302)
-                    self.send_header("Location", redirect + "?" + urlencode({"state": query["state"][0], "code": grant}))
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                assert set(query) == {"client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge",
-                                      "code_challenge_method"}
-                assert query["client_id"] == [CLIENT_ID] and query["response_type"] == ["code"]
-                assert query["code_challenge_method"] == ["S256"] and len(query["code_challenge"][0]) == 43
-                callback = urlsplit(query["redirect_uri"][0])
-                assert callback.scheme == "https" and callback.hostname == "127.0.0.1"
-                assert callback.path == "/v0/resource/plugins/cpa-codex-bps-bridge/oauth-callback.html"
-                approval = html.escape("/authorize?" + urlencode({**query, "confirm": ["yes"]}, doseq=True))
-                self.send_html(f'<a href="{approval}">Confirm browser authorization</a>')
+            if urlsplit(self.path).path == "/backend-api/codex/models":
+                assert self.headers["Authorization"] == f"Bearer {NATIVE_ACCESS}"
+                assert self.headers["ChatGPT-Account-ID"] in accounts
+                assert parse_qs(urlsplit(self.path).query).get("client_version")
+                self.send_json({"models": [{"slug": "fixture", "display_name": "Native fixture",
+                                            "supported_reasoning_levels": [{"effort": "high"}]}]})
                 return
-            if browser_oauth and self.path == "/verify":
-                self.send_html('<form method="post"><label>Device code <input name="code"></label>'
-                               '<button>Authorize test account</button></form>')
-                return
-            if signed and self.path == "/jwks":
-                assert not self.headers.get("Authorization")
-                self.send_json({"keys": [{"kid": "test-signing-key", "kty": "RSA", "use": "sig", "alg": "RS256",
-                                          "n": modulus, "e": "AQAB"}]})
-                return
-            if self.path != "/responses":
+            if self.path != "/basispoints/api/responses":
                 self.send_error(404)
                 return
-            assert any(self.headers.get("Authorization") == f"Bearer {value}" for value in accepted_tokens)
-            assert self.headers["Chatgpt-Account-Id"] == IDENTITY["account_id"]
+            account = self.headers["Chatgpt-Account-Id"]
+            assert account == accepted_tokens[self.headers.get("Authorization")]
             assert self.headers["Sec-WebSocket-Protocol"] == "responses"
             assert not self.headers.get("Cookie") and not self.headers.get("Origin")
             handshakes += 1
-            if not browser_oauth and handshakes == 1:
+            if handshakes == 1:
                 self.send_payload(b"", "text/plain", 503)
                 return
             key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -240,7 +160,7 @@ def mock_bps(directory, *, signed=False, reference=False):
             self.end_headers()
             frame = read_frame(self.rfile)
             assert frame["model"] == "fixture" and frame["type"] == "response.create"
-            requests.append(frame)
+            requests.append({**frame, "fixture_account": account})
             prompt = [item["content"][0]["text"] for item in frame["input"] if item.get("role") == "user"][-1]
             if prompt == "cancellation fixture":
                 send_frame(self.wfile, {"type": "response.output_text.delta", "delta": "cancel-ready"})
@@ -340,15 +260,46 @@ def mock_bps(directory, *, signed=False, reference=False):
             send_frame(self.wfile, {"type": "response.completed", "response": response})
             self.close_connection = True
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    class Tunnel(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_CONNECT(self):
+            # The production URLs and TLS verification stay in use. This proxy
+            # only tunnels the three known authorities to the local TLS fixture.
+            if self.path not in {"auth.openai.com:443", "bps.openai.com:443", "chatgpt.com:443"}:
+                self.send_error(403)
+                return
+            with socket.create_connection(server.server_address, timeout=10) as upstream, selectors.DefaultSelector() as io:
+                self.send_response_only(200, "Connection established")
+                self.end_headers()
+                self.wfile.flush()
+                io.register(self.connection, selectors.EVENT_READ, upstream)
+                io.register(upstream, selectors.EVENT_READ, self.connection)
+                while events := io.select(timeout=30):
+                    for event, _ in events:
+                        try:
+                            data = event.fileobj.recv(65536)
+                            if not data:
+                                return
+                            event.data.sendall(data)
+                        except OSError:
+                            return
+
+    with (http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+          http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tunnel) as proxy):
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(tls_cert, tls_key)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        origin = f"127.0.0.1:{server.server_port}"
+        threads = [threading.Thread(target=item.serve_forever, daemon=True) for item in (server, proxy)]
+        for thread in threads:
+            thread.start()
         try:
-            yield origin, requests, mismatch, tls_cert, canceled
+            yield f"http://127.0.0.1:{proxy.server_port}", requests, mismatch, tls_cert, canceled, selected_identity
         finally:
+            proxy.shutdown()
             server.shutdown()
-            thread.join()
+            for thread in threads:
+                thread.join()

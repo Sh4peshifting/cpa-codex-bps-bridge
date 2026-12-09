@@ -16,7 +16,7 @@ func TestDedicatedCallerRouteStopsBeforeNativeExecutor(t *testing.T) {
 	token := strings.Repeat("fixture", 8)
 	sum := sha256.Sum256([]byte(token))
 	cfg := &settings{keyHash: hex.EncodeToString(sum[:]), enabled: true, models: []string{"gpt-fixture"}}
-	scope := sha256.Sum256([]byte("cli-proxy-api:caller-scope:v1\x00" + cfg.principal()))
+	scope := sha256.Sum256([]byte("cli-proxy-api:caller-scope:v1\x00" + principal(cfg.keyHash)))
 	req := pluginapi.RequestInterceptRequest{
 		Model: "gpt-fixture", RequestedModel: "gpt-fixture", SourceFormat: responses,
 		Metadata: map[string]any{pluginapi.CallerScopeMetadataKey: hex.EncodeToString(scope[:])},

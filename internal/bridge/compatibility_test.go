@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -60,7 +61,7 @@ func TestCompatibilityRejectsUnsupportedInputBeforeDispatch(t *testing.T) {
 			t.Fatalf("unsupported input was accepted: %s", input)
 		}
 	}
-	for _, option := range []string{`"parallel_tool_calls":true`, `"n":2`, `"temperature":0.7`} {
+	for _, option := range []string{`"n":2`, `"temperature":0.7`} {
 		raw := fmt.Appendf(nil, `{"model":"fixture","messages":[{"role":"user","content":"hello"}],%s}`, option)
 		converted, err := chatToResponses(raw)
 		if err == nil {
@@ -144,7 +145,7 @@ func TestGenerationStartLimiterRespectsRequestDeadline(t *testing.T) {
 	}
 }
 
-func TestResponsesWebSocketSessionNeverChangesAccount(t *testing.T) {
+func TestResponsesWebSocketFollowsHostAccountForPortableHistory(t *testing.T) {
 	var sessions socketSessions
 	now := time.Now()
 	const challenge = "MDEyMzQ1Njc4OWFiY2RlZg=="
@@ -153,17 +154,26 @@ func TestResponsesWebSocketSessionNeverChangesAccount(t *testing.T) {
 	if status := sessions.open(challenge, "key digest", now); status != 0 {
 		t.Fatalf("upgrade failed with status %d", status)
 	}
-	if !sessions.bind(challenge, "key digest", "host socket", first, now) {
+	if got := sessions.bind(challenge, "key digest", "host socket", first, nil, now); got != socketAccepted {
 		t.Fatal("could not bind the first WebSocket turn")
 	}
-	if sessions.bind(challenge, "key digest", "host socket", other, now) {
-		t.Fatal("continuation could forward to an unrelated BPS account")
+	digest := sha256.Sum256([]byte("opaque reasoning"))
+	sessions.remember(challenge, "host socket", socketOwner{first.BoundIndex, first.Identity}, digest)
+	history := [][sha256.Size]byte{digest}
+	if got := sessions.bind(challenge, "key digest", "host socket", first, history, now); got != socketAccepted {
+		t.Fatal("the original account could not use its opaque history")
 	}
-	if sessions.bind(challenge, "key digest", "different connection", first, now) {
+	if got := sessions.bind(challenge, "key digest", "host socket", other, history, now); got != socketOpaqueHistory {
+		t.Fatal("opaque history could be sent to a different account")
+	}
+	if got := sessions.bind(challenge, "key digest", "host socket", other, nil, now); got != socketAccepted {
+		t.Fatal("portable full history could not follow the host's new account")
+	}
+	if got := sessions.bind(challenge, "key digest", "different connection", first, nil, now); got != socketInvalid {
 		t.Fatal("different host connection could claim the same session")
 	}
 	now = now.Add(socketIdleTimeout)
-	if sessions.bind(challenge, "key digest", "host socket", first, now) {
+	if got := sessions.bind(challenge, "key digest", "host socket", first, nil, now); got != socketInvalid {
 		t.Fatal("expired WebSocket session could bind again without an upgrade")
 	}
 }

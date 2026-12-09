@@ -14,7 +14,7 @@ func claimsToken(t *testing.T, claims map[string]any) string {
 
 func TestCodexManagerTokenIdentityAndExpiry(t *testing.T) {
 	cfg, err := parseSettings(nil)
-	if err != nil || cfg.verifyMode != codexManagerMode {
+	if err != nil {
 		t.Fatalf("reference settings: %v", err)
 	}
 	now := time.Unix(1_800_000_000, 0)
@@ -45,7 +45,7 @@ func TestCodexManagerTokenIdentityAndExpiry(t *testing.T) {
 			}
 			token := tokenReply{Token: claimsToken(t, claims), Type: tc.tokenType, ExpiresIn: tc.expiry}
 			expected := accountIdentity{Account: "workspace-a", User: tc.user, Workspace: "workspace-a"}
-			expiry, err := verifyToken(t.Context(), nil, &cfg, token, expected, now)
+			expiry, err := verifyToken(&cfg, token, expected, now)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error %v, want %v", err, tc.want)
 			}
@@ -70,7 +70,7 @@ func TestCodexManagerNativeIdentity(t *testing.T) {
 		t.Fatalf("unexpected selected identity: %+v", personal)
 	}
 	workspace := codexManagerFileIdentity("", "tenant::ws=workspace-a", "", "")
-	if workspace != (accountIdentity{Account: "workspace-a", Workspace: "workspace-a"}) || !workspace.usableFor(codexManagerMode) || workspace.usableFor("jwt") {
+	if workspace != (accountIdentity{Account: "workspace-a", Workspace: "workspace-a"}) || !workspace.usable() {
 		t.Fatalf("unexpected workspace fallback: %+v", workspace)
 	}
 }

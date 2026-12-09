@@ -12,22 +12,25 @@ var webAssets embed.FS
 
 var resources = []pluginapi.ResourceRoute{
 	{Path: "/index.html", Menu: Name, Description: "查看 Codex 认证文件及 BPS 执行状态。"},
+	{Path: "/settings.html"},
+	{Path: "/models.html"},
+	{Path: "/accounts.js"},
+	{Path: "/catalog.js"},
 	{Path: "/app.css"},
 	{Path: "/app.js"},
 	{Path: "/session.js"},
 	{Path: "/setup.js"},
-	{Path: "/oauth-callback.html"},
-	{Path: "/oauth-callback.js"},
 }
 
 func serveResource(path string) pluginapi.ManagementResponse {
 	var contentType string
 	switch path {
-	case "index.html", "oauth-callback.html":
+	case "index.html", "settings.html", "models.html":
+		path = "index.html"
 		contentType = "text/html; charset=utf-8"
 	case "app.css":
 		contentType = "text/css; charset=utf-8"
-	case "app.js", "session.js", "setup.js", "oauth-callback.js":
+	case "app.js", "session.js", "setup.js", "accounts.js", "catalog.js":
 		contentType = "text/javascript; charset=utf-8"
 	default:
 		return managementError(http.StatusNotFound, "not_found")

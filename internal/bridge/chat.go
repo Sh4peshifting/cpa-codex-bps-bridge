@@ -18,13 +18,13 @@ func chatToResponses(raw []byte) ([]byte, error) {
 	body := make(map[string]any)
 	for name, value := range request {
 		switch name {
-		case "model", "stream", "reasoning_effort", "parallel_tool_calls", "store", "tool_choice":
+		case "model", "stream", "reasoning_effort", "parallel_tool_calls", "store":
 			body[name] = value
 		case "n":
 			if !bytes.Equal(value, []byte("1")) {
 				return nil, errChat
 			}
-		case "messages", "tools", "response_format":
+		case "messages", "tools", "response_format", "tool_choice":
 			// Converted below.
 		default:
 			return nil, errChat
@@ -62,6 +62,23 @@ func chatToResponses(raw []byte) ([]byte, error) {
 			tools[i] = definition
 		}
 		body["tools"] = tools
+	}
+
+	if choice := request["tool_choice"]; len(choice) != 0 {
+		if choice[0] == '{' {
+			var tool map[string]json.RawMessage
+			if json.Unmarshal(choice, &tool) != nil || len(tool) != 2 {
+				return nil, errChat
+			}
+			definition, err := chatFunction(tool)
+			if err != nil || len(definition) != 1 || len(definition["name"]) == 0 {
+				return nil, errChat
+			}
+			definition["type"] = tool["type"]
+			body["tool_choice"] = definition
+		} else {
+			body["tool_choice"] = choice
+		}
 	}
 
 	if data := request["response_format"]; len(data) != 0 && !bytes.Equal(data, []byte("null")) {

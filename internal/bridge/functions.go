@@ -38,36 +38,70 @@ type functionEnvelope struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
-func prepareFunctions(raw, choice json.RawMessage) (map[string]string, string, error) {
-	var selection string
-	if len(choice) != 0 && (json.Unmarshal(choice, &selection) != nil ||
-		(selection != "auto" && selection != "none" && !bytes.Equal(choice, []byte("null")))) {
-		return nil, "", errors.New("BPS supports tool_choice auto or none")
-	}
+type toolPlan struct {
+	allowed      map[string]string
+	instructions string
+	required     bool
+}
+
+func prepareFunctions(raw, choice json.RawMessage) (toolPlan, error) {
+	var plan toolPlan
 	var tools []map[string]json.RawMessage
 	if len(raw) != 0 && json.Unmarshal(raw, &tools) != nil {
-		return nil, "", errors.New("BPS tool definitions must be an array")
-	}
-	if len(tools) == 0 {
-		return nil, "", nil
+		return plan, errors.New("BPS tool definitions must be an array")
 	}
 	names := make(map[string]string)
 	if err := collectTools(tools, "", 0, names); err != nil {
-		return nil, "", err
+		return plan, err
 	}
-	if selection == "none" {
-		return nil, "Answer with text. The Responses client has disabled new tool calls in this turn.", nil
+	var selected string
+	switch string(choice) {
+	case "", "null", `"auto"`:
+	case `"none"`:
+		if len(tools) != 0 {
+			plan.instructions = "Answer with text. The Responses client has disabled new tool calls in this turn."
+		}
+		return plan, nil
+	case `"required"`:
+		plan.required = true
+	default:
+		var named struct {
+			Type      string `json:"type"`
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		}
+		if !validObject(choice, &named) || (named.Type != "function" && named.Type != "custom") {
+			return plan, errors.New("BPS supports auto, none, required or a named client tool")
+		}
+		selected = qualifiedToolName(named.Namespace, named.Name)
+		if names[selected] != named.Type {
+			return plan, errors.New("BPS tool_choice must identify a declared client tool")
+		}
+		names = map[string]string{selected: named.Type}
+		plan.required = true
+	}
+	if len(names) == 0 {
+		if plan.required {
+			return plan, errors.New("BPS tool_choice requires a declared client tool")
+		}
+		return plan, nil
 	}
 	catalog, err := json.Marshal(tools)
 	if err != nil {
-		return nil, "", err
+		return plan, err
 	}
 	instructions := `The client can execute tools from this JSON catalog. Use at most one run_officejs call at a time. Refer to namespaced tools as namespace.name (for example reports.lookup).
 For a function, put the JSON object {"name":"CATALOG_NAME","arguments":{}} in code and use a short summary. For a custom tool, set summary to exactly codex2api.custom/CATALOG_NAME and put the exact text input in code without wrapping it in JSON or Markdown.
 In both cases set extended_summary to an empty string, destructive to false, and references to an empty array. Do not send Office scripts or use workbook or hosted tools. Tool results in the conversation come from the client. Answer in text if no tool is needed.
 Client tools:
 ` + string(catalog)
-	return names, instructions, nil
+	if selected != "" {
+		instructions += "\nCall only this tool: " + selected + "."
+	} else if plan.required {
+		instructions += "\nMake exactly one client tool call."
+	}
+	plan.allowed, plan.instructions = names, instructions
+	return plan, nil
 }
 
 func collectTools(tools []map[string]json.RawMessage, namespace string, depth int, names map[string]string) error {
@@ -282,6 +316,7 @@ func compactObject(raw []byte) json.RawMessage {
 }
 
 type functionRelay struct {
+	required  bool
 	allowed   map[string]string
 	started   functionCall
 	completed functionCall
@@ -387,11 +422,14 @@ func (r *functionRelay) complete(raw json.RawMessage, emit func(map[string]any) 
 	if json.Unmarshal(raw, &terminal) != nil || terminal.ID == "" || terminal.Status != "completed" || terminal.Output == nil {
 		return nil, errTerminal
 	}
-	var relayed bool
+	var events []map[string]any
 	for index, item := range terminal.Output {
 		var native functionCall
 		if json.Unmarshal(item, &native) == nil && native.Type == "function_call" {
-			call, err := r.finish(native, index, emit)
+			call, err := r.finish(native, index, func(event map[string]any) error {
+				events = append(events, event)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -399,13 +437,12 @@ func (r *functionRelay) complete(raw json.RawMessage, emit func(map[string]any) 
 			if err != nil {
 				return nil, err
 			}
-			relayed = true
 		} else if !textOutputItems([]json.RawMessage{item}) {
 			return nil, errTerminal
 		}
 	}
-	if !relayed {
-		if r.started.ID != "" {
+	if len(events) == 0 {
+		if r.started.ID != "" || r.required {
 			return nil, errFunction
 		}
 		return raw, nil
@@ -419,5 +456,14 @@ func (r *functionRelay) complete(raw json.RawMessage, emit func(map[string]any) 
 		return nil, err
 	}
 	fields["output"] = output
-	return json.Marshal(fields)
+	translated, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	for _, event := range events {
+		if err := emit(event); err != nil {
+			return nil, err
+		}
+	}
+	return translated, nil
 }

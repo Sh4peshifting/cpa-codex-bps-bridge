@@ -57,7 +57,7 @@ func TestLifecycle(t *testing.T) {
 	if !changed.OK || p.settings.Load().pageSize != 7 {
 		t.Fatalf("valid reconfigure: %+v", changed)
 	}
-	for _, config := range []string{"page-size: 101", "page-size: 0", "page-size: 2.0", "page-size: '4'", "page-size: null", "bps-enabled: true", "bps-enabled: 'false'", "page-size: 2\npage-size: 3"} {
+	for _, config := range []string{"page-size: 101", "page-size: 0", "page-size: 2.0", "page-size: '4'", "page-size: null", "bps-enabled: 'false'", "page-size: 2\npage-size: 3"} {
 		t.Run(config, func(t *testing.T) {
 			bad := lifecycle(t, p, pluginabi.MethodPluginReconfigure, 11, config)
 			if bad.OK || p.settings.Load().pageSize != 7 {
@@ -118,17 +118,17 @@ func TestManagementDispatch(t *testing.T) {
 	page := decode[accountPage](t, res.Body)
 	if res.StatusCode != 200 || res.Headers.Get("Cache-Control") != "no-store" ||
 		page.Total != 3 || page.Pages != 2 || len(page.Accounts) != 2 ||
-		page.Accounts[0] != (account{Name: "A.json", Status: "unavailable"}) ||
-		page.Accounts[1] != (account{Name: "a.json", Status: "disabled"}) {
+		page.Accounts[0].Name != "A.json" || page.Accounts[0].Status != "unavailable" ||
+		page.Accounts[1].Name != "a.json" || page.Accounts[1].Status != "disabled" {
 		t.Fatalf("first page: %+v", page)
 	}
 	req.Query.Set("page", "99")
 	res = p.manage(req)
 	page = decode[accountPage](t, res.Body)
-	if page.Page != 2 || len(page.Accounts) != 1 || page.Accounts[0].Name != "z<&>.json" {
+	if page.Page != 2 || len(page.Accounts) != 1 || page.Accounts[0].Name != "z<&>.json" || page.Accounts[0].Email != "hidden@example.invalid" {
 		t.Fatalf("clamped page: %+v", page)
 	}
-	for _, needle := range []string{"internal-id", "hidden@", "/hidden/", "private detail"} {
+	for _, needle := range []string{"internal-id", "/hidden/", "private detail"} {
 		if strings.Contains(string(res.Body), needle) {
 			t.Errorf("response includes %q", needle)
 		}
